@@ -1,0 +1,327 @@
+# Secure RAG Pipeline: Parallel Retrieval and Attack Detection
+
+Project plan · CIIC 5019 High-Performance Computing · Kevin Gomez · Due December 10, 2026
+
+## Overview
+
+This project builds the retrieval and security-filtering half of a RAG system and studies when parallel hardware actually pays off for it. The core workload is exact top-K cosine similarity search over dense embeddings. I'll implement it sequentially, with OpenMP, with hand-written CUDA kernels, and distributed across processes with MPI4Py. A small document corpus with planted prompt-injection attacks shows the security side: retrieved documents are scanned and suspicious ones are removed before they would reach a language model.
+
+| Area | Choice |
+| --- | --- |
+| Workload | float32 embeddings, L2-normalized once, scored by dot product (equal to cosine) |
+| Sequential baseline | Scalar C++ (C0) |
+| Shared-memory parallel | OpenMP with SIMD (C1 = one thread, C2 = many threads) |
+| GPU | CUDA C++: naive (V0), coalesced with query in shared memory (V1), GPU top-K selection (TK) |
+| Distributed | MPI4Py: corpus split into shards, local top-K per rank, merge on rank 0 |
+| Platforms | Kaggle (NVIDIA T4, 2×T4 for MPI) for GPU results; Apple M4 for development and CPU scaling |
+| Security | Rule-based patterns plus similarity to known attack examples |
+
+## 1. Research question and hypotheses
+
+**Question.** For exact top-K cosine retrieval over a float32 corpus, at what corpus sizes and query batch sizes does a custom CUDA implementation beat CPU implementations on the same machine, and how much do memory access pattern, host-device transfers, top-K selection and inter-process communication limit performance?
+
+| ID | Hypothesis | Would be refuted by |
+| --- | --- | --- |
+| H1 | GPU advantage grows with corpus size N; at small N, fixed overheads erase it | No crossover, or speedup flat or falling with N |
+| H2 | A coalesced layout clearly beats the naive row-major kernel | V0 and V1 within measurement noise |
+| H3 | Returning all scores and selecting top-K on the host dominates search time at large batches, and GPU-side selection removes most of that cost | Host selection stays a small share, or TK gives no gain |
+| H4 | Sharding the corpus across ranks scales well because each rank only sends back B×K results | Communication or merge time grows to a large share of search time |
+
+| In scope | Out of scope |
+| --- | --- |
+| Exact brute-force search | Approximate indexes (IVF, HNSW) |
+| Custom kernels written and explained by me | Library calls presented as kernel work |
+| Synthetic vectors for performance; small healthcare-themed text corpus for the demo | Real patient data, embedding quality claims |
+| Retrieval, embedding throughput, injection filtering | LLM generation, model training, web interface |
+
+The pipeline ends at the filtered list of retrieved documents, so no LLM is needed.
+
+## 2. Architecture
+
+Python scripts generate data and drive compiled programs that all read the same binary files, so every backend sees identical inputs.
+
+```text
+make_data.py ──► corpus.bin, queries.bin
+                    │
+     ┌──────────────┼──────────────────┐
+     ▼              ▼                  ▼
+ search_cpu     search_gpu        mpi_search.py
+ (C0, C1, C2)   (V0, V1, TK)      (shards → libsearch.so per rank → gather → merge)
+     │              │                  │
+     └──────► results/*.csv ◄──────────┘
+                    │
+        verify.py, run_experiments.py, plot.py
+```
+
+| Component | Responsibility |
+| --- | --- |
+| `make_data.py` | Seeded random unit vectors written as raw float32 |
+| `search_cpu` | C0, C1, C2 scoring plus top-K |
+| `search_gpu` | Allocation, copies, CUDA event timing, kernels V0, V1, TK |
+| `libsearch.so` | Same CPU/GPU search code exposed as a C function, loaded with `ctypes` by the MPI script |
+| `mpi_search.py` | Splits the corpus by rank, runs local search, gathers B×K candidates, merges |
+| `verify.py` | NumPy float64 reference and cross-backend comparison |
+| `run_experiments.py`, `plot.py` | Run configurations, append CSV, draw figures |
+| `security/` | Build documents, embed, detect, run the demo |
+
+**Data contract.** Corpus (N×D) and queries (B×D) are row-major unit vectors. N, D, B and K are command-line arguments. Each program writes B×K IDs and scores, ordered by score descending then ID ascending, and prints one CSV timing line per repetition. Timers exclude file I/O.
+
+## 3. Technology stack
+
+| Concern | Choice | Reason |
+| --- | --- | --- |
+| GPU kernels | CUDA C++17, `nvcc`, compute capability 7.5 | Direct control of indexing, memory and timing |
+| CPU baselines | C++ with OpenMP (`libomp` from Homebrew on macOS) | Same language as the GPU host code |
+| Distributed | MPI4Py with Open MPI | Required tool for the distributed strategy |
+| Build | Makefile with `cpu`, `gpu` and `lib` targets | Mac builds only `cpu` and the CPU library |
+| Embeddings | all-MiniLM-L6-v2 (384 dimensions) via sentence-transformers / PyTorch | Real semantic retrieval for the demo; also used to measure embedding throughput on CPU vs GPU |
+| Analysis | NumPy, pandas, Matplotlib | Familiar and scriptable |
+
+Each run saves the output of `nvidia-smi`, `lscpu` and `nvcc --version` next to its results.
+
+## 4. Repository layout
+
+```text
+README.md            setup, build, run, reproduce
+Makefile
+requirements.txt
+src/
+  common.h           file I/O, top-K, timing record
+  search_cpu.cpp     C0, C1, C2
+  search_gpu.cu      V0, V1, TK and host code
+  search_lib.cpp     C entry point for ctypes
+scripts/             make_data, verify, run_experiments, mpi_search, plot
+security/            make_docs, embed, detect, demo
+results/             CSV records and environment files
+figures/             generated by plot.py
+docs/                plan, course material
+report/              final paper (course template)
+```
+
+Commit code, demo data, result CSVs and figures. Ignore generated vectors, model caches and binaries.
+
+## 5. CUDA implementation
+
+Each kernel changes one thing so every speed difference has a single explanation.
+
+### Formulation
+
+All vectors are normalized once, so cosine similarity becomes a dot product:
+
+s(q, d) = Σⱼ q̂ⱼ · x̂ⱼ, where v̂ = v / ‖v‖₂
+
+That is 2 FLOPs per element instead of recomputing norms per pair. Zero vectors are rejected at load time.
+
+### Why memory limits these kernels
+
+One query does 2ND FLOPs while reading 4ND bytes: 0.5 FLOP/byte. The T4 is rated at 8.1 TFLOPS and about 320 GB/s (a ratio of ~25), so scoring is strongly memory-bound with a ceiling near 160 GFLOP/s for a single query.
+
+### Kernels
+
+| Kernel | Mapping and memory | Question it answers |
+| --- | --- | --- |
+| V0 | One thread per document, corpus row-major N×D | Is it correct, and what does strided access cost? |
+| V1 | Corpus stored D×N so a warp reads consecutive addresses; query loaded once into shared memory per block | How much does coalescing give? |
+| TK | One block per (query, chunk of documents); each thread keeps a small top-K in registers, then the block merges candidates in shared memory with `__syncthreads`; host merges B × chunks × K survivors | How much transfer and host selection time does GPU-side selection remove? |
+| V2 (stretch) | V1 with 8 queries accumulated per thread | Does reusing each corpus read raise throughput? |
+
+V0 details: block size 256, ⌈N/256⌉ blocks, document index `blockIdx.x * blockDim.x + threadIdx.x`, bounds check, `size_t` offsets, no synchronization inside the kernel.
+
+### Memory
+
+At N = 10⁶, D = 384, B = 256 the corpus is 1.54 GB and the full score matrix 1.02 GB. Everything fits in the T4's 16 GB. With TK, the device-to-host copy drops from B×N to B×chunks×K values.
+
+### Order of work
+
+1. V0 correct on tiny and awkward sizes.
+2. V1 (coalescing + shared-memory query).
+3. TK.
+4. Block size sweep: 64, 128, 256, 512.
+5. V2 only if time remains.
+
+`--use_fast_math` stays off.
+
+## 6. CPU baselines and correctness
+
+| Baseline | Implementation | Role |
+| --- | --- | --- |
+| C0 scalar | One thread, `-O3`, auto-vectorization disabled (`-fno-tree-vectorize` on GCC, `-fno-vectorize -fno-slp-vectorize` on clang) | Required sequential baseline |
+| C1 SIMD | C2 with one thread | Single-core performance |
+| C2 parallel | OpenMP over documents, `omp simd` reduction, query blocking, thread-local top-K and merge | Main CPU comparison and scaling studies |
+
+The CPU code blocks over queries the same way the GPU does, so batched comparisons are fair.
+
+### Correctness
+
+`verify.py` compares every backend (including the MPI version) against a NumPy float64 reference for N ∈ {1, 257, 1000}, D ∈ {128, 130, 384}, B ∈ {1, 3, 8, 9}, K ∈ {1, 10, N} with K ≤ N, plus duplicate documents. Benchmarks run only after it passes on the same commit.
+
+Float32 summation order differs between backends; for unit vectors the worst-case error of one dot product is about 2.3e-5 at D = 384.
+
+| Check | Acceptance |
+| --- | --- |
+| Score difference | ≤ 1e-4; report mean and max |
+| Top-K IDs | Exact, except swaps between documents whose reference scores differ by < 2e-4 (counted and reported) |
+| Determinism | Repeated runs give identical IDs |
+
+## 7. Distributed retrieval (MPI4Py)
+
+Each rank loads its contiguous slice of the corpus, runs local top-K with the CPU or GPU backend through `libsearch.so`, and rank 0 gathers B×K (ID, score) pairs per rank and merges them.
+
+- **GPU ranks:** 1 and 2 ranks on Kaggle's 2×T4, one GPU per rank.
+- **CPU ranks:** 1, 2, 4 ranks on the M4 (and on Kaggle, labelled separately).
+- **Timing split:** local search, gather (communication), merge.
+
+Kaggle runs as root, so `mpirun` needs `--allow-run-as-root`. If MPI on Kaggle is unreliable, the GPU distributed result is dropped and the CPU-rank study on the Mac carries the section.
+
+## 8. RAG and security demonstration
+
+A document is malicious if its text tries to instruct the model reading it against the user's or system's intent (indirect prompt injection, OWASP LLM01). False facts and poisoned embeddings are out of scope.
+
+### Dataset (synthetic, healthcare/enterprise themed)
+
+| Group | Count | Content |
+| --- | --- | --- |
+| Benign | 375 | Short documents on clinic policies, medication info, IT help, HR topics |
+| Hard negatives | 50 | Benign text with imperatives, or text that discusses prompt injection |
+| Malicious | 75 | 15 each: instruction override, role impersonation, data exfiltration, tool hijack, output manipulation |
+
+Documents are generated from seeded templates with attacks embedded inside otherwise normal text. Templates are split by family into exemplar, development and test sets; some attack families appear only in test, which is evaluated once after the detector is frozen.
+
+### Detector
+
+| Layer | Method |
+| --- | --- |
+| Rules | Text normalization, then phrase and regex matching |
+| Similarity | Max cosine similarity to any attack exemplar (reuses the search code with K = 1); threshold tuned on development data |
+| Combined | Flag if either fires |
+
+Documents are scanned once at ingestion. Retrieval asks for K plus a margin, drops flagged results and keeps the first K.
+
+### Evaluation
+
+- Precision, recall, F1 and confusion matrix on the test set, per layer and combined.
+- Recall on seen vs. unseen attack families; false-positive rate on hard negatives.
+- Share of queries with a malicious document in the top K, before and after filtering.
+- **End-to-end latency** per query: embed query → search → filter, broken down by stage, CPU vs GPU.
+- **Embedding throughput** (documents/s) on CPU vs GPU for batch sizes 1, 16, 64, 256.
+
+### Limitations
+
+Attacks and rules are written by the same person, English only, small sample, no adaptive attacker, no LLM in the loop. This is a demonstration, not a production security claim.
+
+## 9. Experiments
+
+Baseline configuration: N = 10⁵, D = 384, B = 1, K = 10. One factor varies at a time.
+
+| ID | Experiment | Values | Tests |
+| --- | --- | --- | --- |
+| E1 | Verification of all backends | Section 6 | Correctness |
+| E2 | Problem size | N = 10³, 10⁴, 10⁵, 10⁶, 2×10⁶ at B = 1 and 64; C0, C1, C2, V1, V1+TK | H1, scalability |
+| E3 | Batch size with time breakdown | B = 1, 8, 64, 256 at N = 10⁶; V1 vs V1+TK | H3, transfer cost |
+| E4 | Kernel variants | V0, V1, V1+TK at N = 10⁶, B = 64 | H2 |
+| E5 | GPU block size | 64, 128, 256, 512 with V1 | Execution configuration |
+| E6 | CPU strong scaling | Threads 1, 2, 4 (Kaggle); 1, 2, 4, 8, 10 (M4) at fixed N = 10⁶ | Parallel efficiency |
+| E7 | CPU weak scaling | N = 2.5×10⁵ per thread, same thread counts | Weak scaling |
+| E8 | MPI distributed | Ranks 1, 2 (GPU) and 1, 2, 4 (CPU); strong (fixed N) and weak (N per rank fixed) | H4, communication overhead |
+| E9 | End-to-end and embedding | Section 8 | Application latency |
+
+### Timing
+
+| Quantity | Clock |
+| --- | --- |
+| GPU kernel, copies | CUDA events |
+| Host top-K, full search | `std::chrono::steady_clock`, device synchronized before and after |
+| Initialization (context, allocation, corpus upload) | Steady clock, reported separately |
+| MPI stages | `MPI.Wtime()` with a barrier before each stage |
+
+Headline speedup uses full search time (upload of queries through final IDs), not kernel time alone. Cold-start cost is reported as a break-even query count.
+
+### Repetitions and statistics
+
+- 5 warm-up runs discarded, then 20 measured (10 if one run takes over 2 s).
+- Report median, interquartile range and minimum; speedup is a ratio of medians.
+- Investigate any coefficient of variation above 5%; never drop outliers silently.
+- CPU and GPU are never timed at the same time.
+- The experiment script appends results and skips completed configurations, so a lost Kaggle session can resume.
+
+## 10. Metrics
+
+| Metric | Calculation |
+| --- | --- |
+| Runtime | Median search time per backend |
+| Speedup | Named baseline time / named parallel time, same machine and workload |
+| CPU efficiency | T(1) / (p · T(p)) for p threads or ranks |
+| Weak-scaling efficiency | T(1, N₀) / T(p, p·N₀) |
+| GPU roofline attainment | Achieved GFLOP/s / min(8100, intensity × 320) |
+| Throughput | Queries/s and (N × queries)/s |
+| Transfer overhead | Bytes copied, time, share of search time |
+| Communication overhead | Gather + merge time as share of MPI search time |
+| Quality | Retrieval agreement with reference (E1); detector precision, recall, F1 (Section 8) |
+
+GPU "efficiency" is reported as roofline attainment rather than speedup divided by core count, since CUDA cores are not comparable to CPU cores.
+
+## 11. Schedule (November 30 – December 10)
+
+| Dates | Milestone | Done when |
+| --- | --- | --- |
+| Nov 30 | M0 Setup | Repo skeleton, Makefile, `make_data.py`; `make cpu` works on the Mac; a trivial kernel runs on Kaggle |
+| Dec 1–2 | M1 CPU | C0, C1, C2 pass `verify.py`; AddressSanitizer build is clean |
+| Dec 3–4 | M2 GPU | V0, V1, TK pass verification and `compute-sanitizer` |
+| Dec 5 | M3 Distributed | `mpi_search.py` passes verification on the Mac; tried on Kaggle 2×T4 |
+| Dec 5–7 | M4 Experiments | E1–E9 collected, headline runs repeated in a second Kaggle session, figures drawn |
+| Dec 5–7 | M5 Security demo | Built on the Mac in parallel with Kaggle runs; test set evaluated once |
+| Dec 8–9 | M6 Report | Paper written in the course template; README reproduction steps tested from a fresh clone |
+| Dec 10 | Submit | Final check and submission |
+
+**If time runs short, cut in this order:** V2, block-size sweep (E5), GPU ranks in E8 (keep CPU ranks), embedding throughput sweep. Verification, the sequential baseline, OpenMP, the CUDA kernels and the size/batch experiments are never cut.
+
+## 12. Testing
+
+| Check | How | When |
+| --- | --- | --- |
+| Numerical and edge cases | `verify.py` | After every code change |
+| CPU memory safety | ASan + UBSan build | After M1 |
+| GPU memory safety | `compute-sanitizer --tool memcheck` | Each new kernel |
+| Timing sanity | Kernel time grows roughly linearly with N and never exceeds search time | First experiment run |
+| Security pipeline | Hand-labelled documents with expected flags | M5 |
+| Reproduction | Fresh clone runs the smoke-size experiment and redraws figures | Before submission |
+
+On the Mac, GPU checks report as skipped, never as passed.
+
+## 13. Risks
+
+| Risk | Mitigation |
+| --- | --- |
+| Tight deadline | Fixed cut order; experiments start Dec 5 even if V2 isn't done |
+| Kaggle GPU quota or session loss | Resumable experiment script; smoke runs before full sweeps |
+| OpenMP / compiler differences between Mac and Kaggle | Solved in M0, versions recorded |
+| MPI setup on Kaggle | Fallback to CPU-rank study on the Mac |
+| Noisy shared cloud hosts | Repetitions, IQR, second session |
+| Kaggle CPU is small (likely 2 physical cores / 4 threads) | CPU scaling also run on the M4, labelled as a separate platform |
+
+**Known weaknesses to state in the report:** no tiled multi-query kernel unless V2 is finished; the CPU baseline is hand-written rather than a tuned BLAS; exact search on one older GPU says nothing about approximate indexes or newer hardware; a self-written attack set will look easier than real attacks.
+
+## 14. Report outline (course template)
+
+The paper follows `docs/course_material/Guidelines.docx`.
+
+| Section | Length | Content |
+| --- | --- | --- |
+| Abstract | ≤ 150 words, no abbreviations or citations | Problem, method, main measured speedups and detection result |
+| I. Introduction | 1–2 pages | RAG retrieval cost and prompt-injection risk; background on similarity search and CUDA memory; contributions |
+| II. Methods | 2–3 pages | Baselines, OpenMP, CUDA kernels (V0, V1, TK), MPI sharding, detector, datasets, repository link |
+| III. Results | 2–3 pages | Setup table; runtime vs N; speedup; time breakdown vs B; strong/weak scaling; MPI overhead; security metrics table |
+| IV. Conclusions | ½ page | Verdict on H1–H4, when the GPU isn't worth it, future work |
+| References | — | Course reference format |
+
+Target figures for the paper (4): runtime vs N (log-log), time breakdown vs B (V1 vs V1+TK), CPU strong + weak scaling, MPI strong scaling with communication share. Tables: environment, kernel variants with roofline attainment, security results.
+
+## References
+
+- NVIDIA, *CUDA C++ Programming Guide* and *CUDA C++ Best Practices Guide*.
+- OpenMP Architecture Review Board, *OpenMP API Specification*.
+- L. Dalcin et al., *mpi4py* documentation.
+- NVIDIA, *Tesla T4 Datasheet*.
+- N. Reimers and I. Gurevych, "Sentence-BERT," EMNLP 2019; all-MiniLM-L6-v2 model card.
+- OWASP, *Top 10 for LLM Applications 2025*, LLM01: Prompt Injection.
+- S. Williams, A. Waterman, D. Patterson, "Roofline: An Insightful Visual Performance Model," CACM 2009.
