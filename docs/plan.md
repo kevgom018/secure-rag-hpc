@@ -13,8 +13,22 @@ This project builds the retrieval and security-filtering half of a RAG system an
 | Shared-memory parallel | OpenMP with SIMD (C1 = one thread, C2 = many threads) |
 | GPU | CUDA C++: naive (V0), coalesced with query in shared memory (V1), GPU top-K selection (TK) |
 | Distributed | MPI4Py: corpus split into shards, local top-K per rank, merge on rank 0 |
-| Platforms | Kaggle (NVIDIA T4, 2×T4 for MPI) for GPU results; Apple M4 for development and CPU scaling |
-| Security | Rule-based patterns plus similarity to known attack examples |
+| Platforms | Kaggle (NVIDIA T4 + its host CPU, 2×T4 for MPI) for every experiment; Apple M4 for development plus a separate CPU scaling study |
+| Security | Rule-based patterns plus similarity to known attack examples, applied to retrieved documents at query time |
+
+### Backend labels
+
+Short names used throughout the plan, tables and figures. Each step changes one thing, so the difference between two neighbours has a single explanation (C0→C1: SIMD, C1→C2: threads, V0→V1: memory layout, V1→V1+TK: where top-K selection happens).
+
+| Label | What it is |
+| --- | --- |
+| C0 | Plain sequential C++, one thread, no SIMD. The required sequential baseline. |
+| C1 | Optimized CPU code with SIMD, still one thread. |
+| C2 | The same optimized code on many threads with OpenMP. The strongest CPU version. |
+| V0 | Simplest CUDA kernel, one GPU thread per document, row-major corpus (uncoalesced reads). |
+| V1 | V0 with the corpus transposed so neighbouring threads read neighbouring memory, and the query in shared memory. |
+| TK | A second kernel that selects the top-K on the GPU instead of copying every score back to the host. |
+| V2 | Optional stretch kernel: V1 processing 8 queries per thread. |
 
 ## 1. Research question and hypotheses
 
@@ -77,7 +91,18 @@ make_data.py ──► corpus.bin, queries.bin
 | Embeddings | all-MiniLM-L6-v2 (384 dimensions) via sentence-transformers / PyTorch | Real semantic retrieval for the demo; also used to measure embedding throughput on CPU vs GPU |
 | Analysis | NumPy, pandas, Matplotlib | Familiar and scriptable |
 
-Each run saves the output of `nvidia-smi`, `lscpu` and `nvcc --version` next to its results.
+### Platforms and controlled environment
+
+| Platform | What runs there | Role in the report |
+| --- | --- | --- |
+| Kaggle (T4 GPU + its host CPU) | Every experiment: CPU baselines C0–C2, all GPU kernels, block sizes, thread scaling on its 4 hardware threads, MPI with 2×T4, end-to-end latency | Source of every CPU-vs-GPU speedup |
+| Apple M4 (CPU only) | Development and verification; CPU strong and weak scaling up to 10 threads; MPI with CPU ranks | A separate, labelled scaling study, because the Kaggle CPU has too few cores for a meaningful curve |
+
+**Same-session rule.** The CPU and GPU sides of any comparison run in the same Kaggle session, one after the other and never at the same time. Each new session may land on a different physical host, so keeping one session holds the CPU model, memory, driver and background load constant. Headline configurations are repeated in a second session to check stability.
+
+**No mixing.** Results from different platforms (Kaggle, M4, or Colab if it is ever needed as a fallback) never appear in the same comparison, and every figure names its platform.
+
+Each session saves the output of `nvidia-smi`, `lscpu` and `nvcc --version` next to its results.
 
 ## 4. Repository layout
 
@@ -195,14 +220,15 @@ Documents are generated from seeded templates with attacks embedded inside other
 | Similarity | Max cosine similarity to any attack exemplar (reuses the search code with K = 1); threshold tuned on development data |
 | Combined | Flag if either fires |
 
-Documents are scanned once at ingestion. Retrieval asks for K plus a margin, drops flagged results and keeps the first K.
+**When scanning happens.** The detector runs at query time on the retrieved results, matching the project's focus on malicious retrieved content and end-to-end latency. Retrieval asks for K plus a margin, the detector scans those candidates, flagged ones are dropped and the first K clean ones are kept (the margin widens if too few survive). As a comparison, I also time scanning the whole corpus once at ingestion, which moves the cost out of the query path but requires a full rescan whenever rules or exemplars change. The rule layer parallelizes across documents with OpenMP; the similarity layer reuses the search kernels.
 
 ### Evaluation
 
 - Precision, recall, F1 and confusion matrix on the test set, per layer and combined.
 - Recall on seen vs. unseen attack families; false-positive rate on hard negatives.
 - Share of queries with a malicious document in the top K, before and after filtering.
-- **End-to-end latency** per query: embed query → search → filter, broken down by stage, CPU vs GPU.
+- **End-to-end latency** per query: embed query → search → scan and filter, broken down by stage, CPU vs GPU.
+- **Ingestion scan throughput** (documents/s) for the full corpus, CPU vs GPU, as the comparison point for query-time scanning.
 - **Embedding throughput** (documents/s) on CPU vs GPU for batch sizes 1, 16, 64, 256.
 
 ### Limitations
