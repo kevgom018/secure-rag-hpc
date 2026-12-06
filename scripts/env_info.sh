@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
 # Record the hardware and toolchain of the current machine.
-# Usage: scripts/env_info.sh [label]   -> results/env/<label>_<timestamp>.txt
+# Usage: scripts/env_info.sh [label]   -> results/env/<label>_<date>.txt
+# A second run on the same day gets _2, _3, ... appended.
 set -u
 
 label="${1:-$(hostname -s)}"
-stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+day="$(date -u +%Y-%m-%d)"
 mkdir -p results/env
-out="results/env/${label}_${stamp}.txt"
+out="results/env/${label}_${day}.txt"
+n=2
+while [ -e "$out" ]; do
+    out="results/env/${label}_${day}_${n}.txt"
+    n=$((n + 1))
+done
 
 section() { printf '\n===== %s =====\n' "$1"; }
 
 {
     echo "label: $label"
-    echo "utc: $stamp"
+    echo "date: $(date -u '+%Y-%m-%d %H:%M') UTC"
     echo "commit: $(git rev-parse --short HEAD 2>/dev/null || echo none)"
     echo "dirty: $(git status --porcelain 2>/dev/null | grep -qv '^??' && echo yes || echo no)"
 

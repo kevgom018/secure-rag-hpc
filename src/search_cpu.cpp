@@ -3,7 +3,7 @@
 // M1 adds the C0, C1 and C2 backends.
 //
 // Usage:
-//   search_cpu --corpus data/corpus.bin --queries data/queries.bin \
+//   search_cpu --corpus data/corpus.bin --queries data/queries.bin
 //              --n N --d D --b B [--k K] [--threads T]
 
 #include <omp.h>
