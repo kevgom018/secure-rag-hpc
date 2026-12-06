@@ -1,4 +1,4 @@
-// C1 and C2: OpenMP + SIMD backend.
+// cpu-simd and cpu-openmp: OpenMP + SIMD backend.
 
 #include <omp.h>
 

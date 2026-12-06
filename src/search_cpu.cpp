@@ -1,8 +1,8 @@
-// CPU search program: exact top-K cosine similarity with the C0, C1 or C2
+// CPU search program: exact top-K cosine similarity with the cpu-scalar, cpu-simd or cpu-openmp
 // backend.
 //
 // Usage:
-//   search_cpu --backend c0|c1|c2 --corpus FILE --queries FILE
+//   search_cpu --backend cpu-scalar|cpu-simd|cpu-openmp --corpus FILE --queries FILE
 //              --n N --d D --b B [--k 10] [--threads T]
 //              [--warmup 5] [--reps 20] [--limit-queries L]
 //              [--out-ids FILE] [--out-scores FILE]
@@ -37,8 +37,8 @@ int main(int argc, char** argv) {
     const std::string out_ids = args.str("--out-ids", "");
     const std::string out_scores = args.str("--out-scores", "");
 
-    if (backend != "c0" && backend != "c1" && backend != "c2") {
-        std::fprintf(stderr, "--backend must be c0, c1 or c2\n");
+    if (backend != "cpu-scalar" && backend != "cpu-simd" && backend != "cpu-openmp") {
+        std::fprintf(stderr, "--backend must be cpu-scalar, cpu-simd or cpu-openmp\n");
         return 2;
     }
     if (k == 0 || k > n) {
@@ -50,11 +50,11 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // C0 is sequential by definition and C1 is the OpenMP code on one thread.
+    // cpu-scalar is sequential by definition and cpu-simd is the OpenMP code on one thread.
     int threads = (int)args.num("--threads", omp_get_max_threads());
-    if (backend != "c2") threads = 1;
+    if (backend != "cpu-openmp") threads = 1;
     omp_set_num_threads(threads);
-    const bool use_omp = backend != "c0";
+    const bool use_omp = backend != "cpu-scalar";
 
     std::vector<float> corpus = load_matrix(corpus_path, n, d);
     std::vector<float> queries = load_matrix(queries_path, b_file, d);
@@ -84,13 +84,13 @@ int main(int argc, char** argv) {
             if (use_omp)
                 score_omp(corpus.data(), n, d, qptr, qb, scores.data());
             else
-                score_c0(corpus.data(), n, d, qptr, qb, scores.data());
+                score_scalar(corpus.data(), n, d, qptr, qb, scores.data());
             score_ms += ms_since(t);
 
             t = Clock::now();
             for (size_t q = 0; q < qb; ++q) {
                 const float* row = scores.data() + q * n;
-                std::vector<Hit> top = use_omp ? select_omp(row, n, k) : select_c0(row, n, k);
+                std::vector<Hit> top = use_omp ? select_omp(row, n, k) : select_scalar(row, n, k);
                 std::copy(top.begin(), top.end(), results.begin() + (q0 + q) * k);
             }
             select_ms += ms_since(t);

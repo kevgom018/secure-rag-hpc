@@ -9,9 +9,11 @@ Acceptance (see docs/plan.md, section 6):
   * returned IDs match the reference exactly, except swaps between documents
     whose reference scores differ by less than 2e-4 (counted and reported)
   * no duplicate IDs, scores in non-increasing order
-  * repeated runs give identical results; C1 and C2 give identical results
+  * repeated runs give identical results; cpu-simd and cpu-openmp give identical results;
+    gpu-topk gives the same results as gpu-coalesced (it selects from the same scores)
 
 GPU backends are reported as SKIPPED when bin/search_gpu is not built.
+gpu-topk supports K <= 32, so cases with larger K skip it.
 
 Usage:
     python scripts/verify.py [--save results/verification.csv] [--keep]
@@ -54,17 +56,26 @@ GRID_D = [128, 130, 384]
 GRID_B = [1, 3, 8, 9]
 
 
-def backends():
-    """List every backend to test as (label, program, extra arguments).
+TK_MAX_K = 32  # largest K the GPU top-K kernel supports
 
-    C2 runs with 3 threads (odd, so documents don't split evenly between
+
+def backends():
+    """List every backend to test as (label, program, extra arguments, max K).
+
+    cpu-openmp runs with 3 threads (odd, so documents don't split evenly between
     threads) and 4 threads (even), to catch mistakes in how work is divided.
+    gpu-coalesced also runs with blocks of 64 and 512 threads, so the shared-memory query
+    load is tested with fewer and more threads than the query has elements.
     """
-    cpu = [("c0", CPU_BIN, ["--backend", "c0"]),
-           ("c1", CPU_BIN, ["--backend", "c1"]),
-           ("c2-t3", CPU_BIN, ["--backend", "c2", "--threads", "3"]),
-           ("c2-t4", CPU_BIN, ["--backend", "c2", "--threads", "4"])]
-    gpu = [(v, GPU_BIN, ["--backend", v]) for v in ("v0", "v1", "tk")]
+    cpu = [("cpu-scalar", CPU_BIN, ["--backend", "cpu-scalar"], None),
+           ("cpu-simd", CPU_BIN, ["--backend", "cpu-simd"], None),
+           ("cpu-openmp-t3", CPU_BIN, ["--backend", "cpu-openmp", "--threads", "3"], None),
+           ("cpu-openmp-t4", CPU_BIN, ["--backend", "cpu-openmp", "--threads", "4"], None)]
+    gpu = [("gpu-basic", GPU_BIN, ["--backend", "gpu-basic"], None),
+           ("gpu-coalesced", GPU_BIN, ["--backend", "gpu-coalesced"], None),
+           ("gpu-coalesced-b64", GPU_BIN, ["--backend", "gpu-coalesced", "--block", "64"], None),
+           ("gpu-coalesced-b512", GPU_BIN, ["--backend", "gpu-coalesced", "--block", "512"], None),
+           ("gpu-topk", GPU_BIN, ["--backend", "gpu-topk"], TK_MAX_K)]
     return cpu, gpu
 
 
@@ -198,9 +209,11 @@ def main():
     # GPU backends are only tested if the GPU program has been built, which
     # happens on Kaggle. On the Mac they are listed as SKIPPED, never PASS.
     cpu, gpu = backends()
-    active = cpu + (gpu if os.path.exists(GPU_BIN) else [])
-    tallies = {label: Tally() for label, _, _ in active}
-    determinism = []
+    have_gpu = os.path.exists(GPU_BIN)
+    active = cpu + (gpu if have_gpu else [])
+    tallies = {label: Tally() for label, _, _, _ in active}
+    determinism = []      # (case, cpu-simd == cpu-openmp, cpu-openmp repeat identical)
+    gpu_determinism = []  # (case, gpu-topk == gpu-coalesced, gpu-coalesced repeat identical, gpu-basic == gpu-coalesced)
 
     # ---- build the list of test cases -------------------------------------
     # Every combination of N, D and B from the grid, each with K = 1, 10 and N
@@ -220,7 +233,9 @@ def main():
         case_dir, corpus, queries = make_case(name, n, d, b, seed=1000 + i, duplicates=dup)
         ref_s, ref_top = reference(corpus, queries, k)
         outputs = {}
-        for label, binary, extra in active:
+        for label, binary, extra, max_k in active:
+            if max_k is not None and k > max_k:
+                continue  # outside what this backend supports (gpu-topk: K <= 32)
             ids, scores, err = run_backend(binary, extra, case_dir, n, d, b, k, label)
             if err is not None:
                 tallies[label].add(name, [f"program failed: {err}"], 0, np.array([0.0]))
@@ -233,23 +248,40 @@ def main():
             tallies[label].add(name, errors, excused, score_err)
             outputs[label] = (ids, scores)
 
-        # Determinism. C1 and C2 run the same arithmetic per document, so they
-        # must agree bit for bit regardless of thread count, and running C2 a
+        # Determinism. cpu-simd and cpu-openmp run the same arithmetic per document, so they
+        # must agree bit for bit regardless of thread count, and running cpu-openmp a
         # second time must give exactly the same output.
-        if "c1" in outputs and "c2-t4" in outputs:
-            ids_r, scores_r, _ = run_backend(CPU_BIN, ["--backend", "c2", "--threads", "4"],
-                                             case_dir, n, d, b, k, "c2-t4-repeat")
+        if "cpu-simd" in outputs and "cpu-openmp-t4" in outputs:
+            ids_r, scores_r, _ = run_backend(CPU_BIN, ["--backend", "cpu-openmp", "--threads", "4"],
+                                             case_dir, n, d, b, k, "cpu-openmp-t4-repeat")
             same_threads = all(np.array_equal(x, y) for x, y in
-                               zip(outputs["c1"], outputs["c2-t4"]))
-            same_repeat = (ids_r is not None and np.array_equal(ids_r, outputs["c2-t4"][0])
-                           and np.array_equal(scores_r, outputs["c2-t4"][1]))
+                               zip(outputs["cpu-simd"], outputs["cpu-openmp-t4"]))
+            same_repeat = (ids_r is not None and np.array_equal(ids_r, outputs["cpu-openmp-t4"][0])
+                           and np.array_equal(scores_r, outputs["cpu-openmp-t4"][1]))
             determinism.append((name, same_threads, same_repeat))
+
+        # GPU determinism. gpu-topk selects from exactly the same scores as gpu-coalesced, so it
+        # must return identical results; a repeated gpu-coalesced run must too. gpu-basic and gpu-coalesced
+        # add the products in the same order, so they are expected to match
+        # bit for bit as well (reported, but not required to pass).
+        if "gpu-coalesced" in outputs:
+            ids_r, scores_r, _ = run_backend(GPU_BIN, ["--backend", "gpu-coalesced"],
+                                             case_dir, n, d, b, k, "gpu-coalesced-repeat")
+            same_repeat = (ids_r is not None and np.array_equal(ids_r, outputs["gpu-coalesced"][0])
+                           and np.array_equal(scores_r, outputs["gpu-coalesced"][1]))
+            tk_same = ("gpu-topk" not in outputs or
+                       all(np.array_equal(x, y) for x, y in zip(outputs["gpu-topk"], outputs["gpu-coalesced"])))
+            v0_same = ("gpu-basic" in outputs and
+                       all(np.array_equal(x, y) for x, y in zip(outputs["gpu-basic"], outputs["gpu-coalesced"])))
+            gpu_determinism.append((name, tk_same, same_repeat, v0_same))
 
     # Inputs that are not unit length must be rejected, because the programs
     # rely on the dot product being equal to cosine similarity.
     bad_dir, corpus, queries = make_case("non_unit", 10, 16, 1, seed=99)
     (corpus * 2).tofile(os.path.join(bad_dir, "corpus.bin"))
-    rejected = run_backend(CPU_BIN, ["--backend", "c0"], bad_dir, 10, 16, 1, 1, "bad")[2] is not None
+    rejected = run_backend(CPU_BIN, ["--backend", "cpu-scalar"], bad_dir, 10, 16, 1, 1, "bad")[2] is not None
+    if have_gpu:
+        rejected &= run_backend(GPU_BIN, ["--backend", "gpu-coalesced"], bad_dir, 10, 16, 1, 1, "bad-gpu")[2] is not None
 
     if not a.keep:
         shutil.rmtree(WORK, ignore_errors=True)
@@ -260,28 +292,38 @@ def main():
     ok = True
     print(f"{len(cases)} cases (grid N={GRID_N}, D={GRID_D}, B={GRID_B}, K in 1/10/N, "
           f"plus duplicates and N=100000)\n")
-    print(f"{'backend':<8} {'cases':>5} {'max err':>10} {'mean err':>10} "
+    print(f"{'backend':<18} {'cases':>5} {'max err':>10} {'mean err':>10} "
           f"{'excused':>8} {'result':>8}")
     rows = []
-    for label, _, _ in cpu + gpu:
+    for label, _, _, _ in cpu + gpu:
         if label not in tallies:
-            print(f"{label:<8} {'-':>5} {'-':>10} {'-':>10} {'-':>8} {'SKIPPED':>8}")
+            print(f"{label:<18} {'-':>5} {'-':>10} {'-':>10} {'-':>8} {'SKIPPED':>8}")
             rows.append((label, 0, "", "", "", "SKIPPED"))
             continue
         t = tallies[label]
         errs = np.concatenate(t.errs)
         result = "PASS" if not t.failures else "FAIL"
         ok &= not t.failures
-        print(f"{label:<8} {t.cases:>5} {errs.max():>10.2e} {errs.mean():>10.2e} "
+        print(f"{label:<18} {t.cases:>5} {errs.max():>10.2e} {errs.mean():>10.2e} "
               f"{t.excused:>8} {result:>8}")
         rows.append((label, t.cases, f"{errs.max():.3e}", f"{errs.mean():.3e}", t.excused, result))
 
     det_threads = all(x[1] for x in determinism)
     det_repeat = all(x[2] for x in determinism)
     ok &= det_threads and det_repeat and rejected
-    print(f"\nC1 == C2 bit for bit (1 vs 4 threads): {'PASS' if det_threads else 'FAIL'}")
-    print(f"C2 repeated run identical:             {'PASS' if det_repeat else 'FAIL'}")
-    print(f"Non-unit input rejected:               {'PASS' if rejected else 'FAIL'}")
+    print(f"\ncpu-simd == cpu-openmp bit for bit:     {'PASS' if det_threads else 'FAIL'}")
+    print(f"cpu-openmp repeated run identical:      {'PASS' if det_repeat else 'FAIL'}")
+    print(f"Non-unit input rejected:                {'PASS' if rejected else 'FAIL'}")
+    if have_gpu:
+        tk_same = all(x[1] for x in gpu_determinism)
+        v1_repeat = all(x[2] for x in gpu_determinism)
+        v0_same = all(x[3] for x in gpu_determinism)
+        ok &= tk_same and v1_repeat
+        print(f"gpu-topk == gpu-coalesced bit for bit:  {'PASS' if tk_same else 'FAIL'}")
+        print(f"gpu-coalesced repeated run identical:   {'PASS' if v1_repeat else 'FAIL'}")
+        print(f"gpu-basic == gpu-coalesced (info only): {'yes' if v0_same else 'no'}")
+    else:
+        print("GPU checks:                             SKIPPED (bin/search_gpu not built)")
 
     # Show the first few failures per backend, enough to start debugging.
     for label in tallies:
