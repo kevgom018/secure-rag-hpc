@@ -17,3 +17,4 @@ data/
 
 # Model caches
 .cache/
+build/
