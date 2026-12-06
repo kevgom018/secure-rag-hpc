@@ -10,13 +10,14 @@ Acceptance (see docs/plan.md, section 6):
     whose reference scores differ by less than 2e-4 (counted and reported)
   * no duplicate IDs, scores in non-increasing order
   * repeated runs give identical results; cpu-simd and cpu-openmp give identical results;
-    gpu-topk gives the same results as gpu-coalesced (it selects from the same scores)
+    gpu-topk and gpu-batched give the same results as gpu-coalesced (same sums,
+    added in the same order)
 
 GPU backends are reported as SKIPPED when bin/search_gpu is not built.
-gpu-topk supports K <= 32, so cases with larger K skip it.
+gpu-topk and gpu-batched support K <= 32, so cases with larger K skip them.
 
 Usage:
-    python scripts/verify.py [--save results/verification.csv] [--keep]
+    python scripts/verify.py [--save results/verification.csv]
 """
 
 import argparse
@@ -75,7 +76,8 @@ def backends():
            ("gpu-coalesced", GPU_BIN, ["--backend", "gpu-coalesced"], None),
            ("gpu-coalesced-b64", GPU_BIN, ["--backend", "gpu-coalesced", "--block", "64"], None),
            ("gpu-coalesced-b512", GPU_BIN, ["--backend", "gpu-coalesced", "--block", "512"], None),
-           ("gpu-topk", GPU_BIN, ["--backend", "gpu-topk"], TK_MAX_K)]
+           ("gpu-topk", GPU_BIN, ["--backend", "gpu-topk"], TK_MAX_K),
+           ("gpu-batched", GPU_BIN, ["--backend", "gpu-batched"], TK_MAX_K)]
     return cpu, gpu
 
 
@@ -200,7 +202,6 @@ def make_case(name, n, d, b, seed, duplicates=False):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--save", help="write a per-backend summary CSV here")
-    p.add_argument("--keep", action="store_true", help="keep data/verify afterwards")
     a = p.parse_args()
 
     if not os.path.exists(CPU_BIN):
@@ -213,7 +214,7 @@ def main():
     active = cpu + (gpu if have_gpu else [])
     tallies = {label: Tally() for label, _, _, _ in active}
     determinism = []      # (case, cpu-simd == cpu-openmp, cpu-openmp repeat identical)
-    gpu_determinism = []  # (case, gpu-topk == gpu-coalesced, gpu-coalesced repeat identical, gpu-basic == gpu-coalesced)
+    gpu_determinism = []  # (case, gpu-topk/gpu-batched == gpu-coalesced, gpu-coalesced repeat identical, gpu-basic == gpu-coalesced)
 
     # ---- build the list of test cases -------------------------------------
     # Every combination of N, D and B from the grid, each with K = 1, 10 and N
@@ -235,7 +236,7 @@ def main():
         outputs = {}
         for label, binary, extra, max_k in active:
             if max_k is not None and k > max_k:
-                continue  # outside what this backend supports (gpu-topk: K <= 32)
+                continue  # outside what this backend supports (GPU top-K: K <= 32)
             ids, scores, err = run_backend(binary, extra, case_dir, n, d, b, k, label)
             if err is not None:
                 tallies[label].add(name, [f"program failed: {err}"], 0, np.array([0.0]))
@@ -260,17 +261,19 @@ def main():
                            and np.array_equal(scores_r, outputs["cpu-openmp-t4"][1]))
             determinism.append((name, same_threads, same_repeat))
 
-        # GPU determinism. gpu-topk selects from exactly the same scores as gpu-coalesced, so it
-        # must return identical results; a repeated gpu-coalesced run must too. gpu-basic and gpu-coalesced
-        # add the products in the same order, so they are expected to match
-        # bit for bit as well (reported, but not required to pass).
+        # GPU determinism. gpu-topk selects from exactly the same scores as
+        # gpu-coalesced, and gpu-batched adds the same products in the same
+        # order, so both must return identical results; a repeated gpu-coalesced
+        # run must too. gpu-basic also adds in the same order, so it is expected
+        # to match bit for bit as well (reported, but not required to pass).
         if "gpu-coalesced" in outputs:
             ids_r, scores_r, _ = run_backend(GPU_BIN, ["--backend", "gpu-coalesced"],
                                              case_dir, n, d, b, k, "gpu-coalesced-repeat")
             same_repeat = (ids_r is not None and np.array_equal(ids_r, outputs["gpu-coalesced"][0])
                            and np.array_equal(scores_r, outputs["gpu-coalesced"][1]))
-            tk_same = ("gpu-topk" not in outputs or
-                       all(np.array_equal(x, y) for x, y in zip(outputs["gpu-topk"], outputs["gpu-coalesced"])))
+            tk_same = all(np.array_equal(x, y)
+                          for label in ("gpu-topk", "gpu-batched") if label in outputs
+                          for x, y in zip(outputs[label], outputs["gpu-coalesced"]))
             v0_same = ("gpu-basic" in outputs and
                        all(np.array_equal(x, y) for x, y in zip(outputs["gpu-basic"], outputs["gpu-coalesced"])))
             gpu_determinism.append((name, tk_same, same_repeat, v0_same))
@@ -283,8 +286,7 @@ def main():
     if have_gpu:
         rejected &= run_backend(GPU_BIN, ["--backend", "gpu-coalesced"], bad_dir, 10, 16, 1, 1, "bad-gpu")[2] is not None
 
-    if not a.keep:
-        shutil.rmtree(WORK, ignore_errors=True)
+    shutil.rmtree(WORK, ignore_errors=True)
 
     # ---- report -----------------------------------------------------------
     # One row per backend: cases run, largest and average score error,
@@ -319,7 +321,7 @@ def main():
         v1_repeat = all(x[2] for x in gpu_determinism)
         v0_same = all(x[3] for x in gpu_determinism)
         ok &= tk_same and v1_repeat
-        print(f"gpu-topk == gpu-coalesced bit for bit:  {'PASS' if tk_same else 'FAIL'}")
+        print(f"gpu-topk, gpu-batched == gpu-coalesced: {'PASS' if tk_same else 'FAIL'}")
         print(f"gpu-coalesced repeated run identical:   {'PASS' if v1_repeat else 'FAIL'}")
         print(f"gpu-basic == gpu-coalesced (info only): {'yes' if v0_same else 'no'}")
     else:

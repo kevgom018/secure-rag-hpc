@@ -11,14 +11,14 @@ This project builds the retrieval and security-filtering half of a RAG system an
 | Workload | float32 embeddings, L2-normalized once, scored by dot product (equal to cosine) |
 | Sequential baseline | Scalar C++ (cpu-scalar) |
 | Shared-memory parallel | OpenMP with SIMD (cpu-simd = one thread, cpu-openmp = many threads) |
-| GPU | CUDA C++: naive (gpu-basic), coalesced with query in shared memory (gpu-coalesced), GPU top-K selection (gpu-topk) |
+| GPU | CUDA C++: naive (gpu-basic), coalesced with query in shared memory (gpu-coalesced), GPU top-K selection (gpu-topk), 8 queries per corpus read (gpu-batched) |
 | Distributed | MPI4Py: corpus split into shards, local top-K per rank, merge on rank 0 |
 | Platforms | Kaggle (NVIDIA T4 + its host CPU, 2×T4 for MPI) for every experiment; Apple M4 for development plus a separate CPU scaling study |
 | Security | Rule-based patterns plus similarity to known attack examples, applied to retrieved documents at query time |
 
 ### Backend labels
 
-Short names used throughout the plan, tables and figures. Each step changes one thing, so the difference between two neighbours has a single explanation (cpu-scalar→cpu-simd: SIMD, cpu-simd→cpu-openmp: threads, gpu-basic→gpu-coalesced: memory layout, gpu-coalesced→gpu-topk: where top-K selection happens).
+Short names used throughout the plan, tables and figures. Each step changes one thing, so the difference between two neighbours has a single explanation (cpu-scalar→cpu-simd: SIMD, cpu-simd→cpu-openmp: threads, gpu-basic→gpu-coalesced: memory layout, gpu-coalesced→gpu-topk: where top-K selection happens, gpu-topk→gpu-batched: how many queries share each corpus read).
 
 | Label | What it is |
 | --- | --- |
@@ -28,7 +28,7 @@ Short names used throughout the plan, tables and figures. Each step changes one 
 | gpu-basic | Simplest CUDA kernel, one GPU thread per document, row-major corpus (uncoalesced reads). |
 | gpu-coalesced | gpu-basic with the corpus transposed so neighbouring threads read neighbouring memory, and the query in shared memory. |
 | gpu-topk | A second kernel that selects the top-K on the GPU instead of copying every score back to the host. |
-| gpu-batched | Optional stretch kernel: gpu-coalesced processing 8 queries per thread. |
+| gpu-batched | gpu-topk with each thread scoring its document against 8 queries, so each corpus read is used 8 times. The GPU counterpart of the CPU's query blocking. |
 
 ## 1. Research question and hypotheses
 
@@ -60,7 +60,7 @@ make_data.py ──► corpus.bin, queries.bin
      ┌──────────────┼──────────────────┐
      ▼              ▼                  ▼
  search_cpu     search_gpu        mpi_search.py
- (cpu-scalar, cpu-simd, cpu-openmp)   (gpu-basic, gpu-coalesced, gpu-topk)      (shards → libsearch.so per rank → gather → merge)
+ (cpu-scalar, cpu-simd, cpu-openmp)   (gpu-basic … gpu-batched)      (shards → libsearch.so per rank → gather → merge)
      │              │                  │
      └──────► results/*.csv ◄──────────┘
                     │
@@ -71,7 +71,7 @@ make_data.py ──► corpus.bin, queries.bin
 | --- | --- |
 | `make_data.py` | Seeded random unit vectors written as raw float32 |
 | `search_cpu` | cpu-scalar, cpu-simd, cpu-openmp scoring plus top-K |
-| `search_gpu` | Allocation, copies, CUDA event timing, kernels gpu-basic, gpu-coalesced, gpu-topk |
+| `search_gpu` | Allocation, copies, CUDA event timing, kernels gpu-basic, gpu-coalesced, gpu-topk, gpu-batched |
 | `libsearch.so` | Same CPU/GPU search code exposed as a C function, loaded with `ctypes` by the MPI script |
 | `mpi_search.py` | Splits the corpus by rank, runs local search, gathers B×K candidates, merges |
 | `verify.py` | NumPy float64 reference and cross-backend comparison |
@@ -111,9 +111,13 @@ README.md            setup, build, run, reproduce
 Makefile
 requirements.txt
 src/
-  common.h           file I/O, top-K, timing record
-  search_cpu.cpp     cpu-scalar, cpu-simd, cpu-openmp
-  search_gpu.cu      gpu-basic, gpu-coalesced, gpu-topk and host code
+  common.h           argument parsing, file I/O, timing
+  topk.h             top-K selection shared by every version
+  cpu_backends.h     CPU scoring and selection functions
+  cpu_scalar.cpp     cpu-scalar
+  cpu_omp.cpp        cpu-simd, cpu-openmp
+  search_cpu.cpp     CPU program
+  search_gpu.cu      gpu-basic, gpu-coalesced, gpu-topk, gpu-batched and host code
   search_lib.cpp     C entry point for ctypes
 scripts/             make_data, verify, run_experiments, mpi_search, plot
 security/            make_docs, embed, detect, demo
@@ -147,8 +151,8 @@ One query does 2ND FLOPs while reading 4ND bytes: 0.5 FLOP/byte. The T4 is rated
 | --- | --- | --- |
 | gpu-basic | One thread per document, corpus row-major N×D | Is it correct, and what does strided access cost? |
 | gpu-coalesced | Corpus stored D×N so a warp reads consecutive addresses; query loaded once into shared memory per block | How much does coalescing give? |
-| gpu-topk | One block per (query, chunk of documents); each thread keeps a small top-K in registers, then the block merges candidates in shared memory with `__syncthreads`; host merges B × chunks × K survivors | How much transfer and host selection time does GPU-side selection remove? |
-| gpu-batched (stretch) | gpu-coalesced with 8 queries accumulated per thread | Does reusing each corpus read raise throughput? |
+| gpu-topk | One block per (query, chunk of documents); each thread keeps a small sorted top-K in shared memory, then the block merges candidates in shared memory with `__syncthreads`; host merges B × chunks × K survivors | How much transfer and host selection time does GPU-side selection remove? |
+| gpu-batched | gpu-topk scoring with grid y over groups of 8 queries; the group's queries sit interleaved in shared memory (read as `float4`) and each thread keeps 8 sums in registers | How much does reusing each corpus read raise throughput? |
 
 gpu-basic details: block size 256, ⌈N/256⌉ blocks, document index `blockIdx.x * blockDim.x + threadIdx.x`, bounds check, `size_t` offsets, no synchronization inside the kernel.
 
@@ -161,8 +165,8 @@ At N = 10⁶, D = 384, B = 256 the corpus is 1.54 GB and the full score matrix 1
 1. gpu-basic correct on tiny and awkward sizes.
 2. gpu-coalesced (coalescing + shared-memory query).
 3. gpu-topk.
-4. Block size sweep: 64, 128, 256, 512.
-5. gpu-batched only if time remains.
+4. gpu-batched.
+5. Block size sweep: 64, 128, 256, 512.
 
 `--use_fast_math` stays off.
 
@@ -174,7 +178,7 @@ At N = 10⁶, D = 384, B = 256 the corpus is 1.54 GB and the full score matrix 1
 | cpu-simd | cpu-openmp with one thread | Single-core performance |
 | cpu-openmp | OpenMP over documents, `omp simd` reduction, query blocking, thread-local top-K and merge | Main CPU comparison and scaling studies |
 
-The CPU code blocks over queries the same way the GPU does, so batched comparisons are fair.
+The CPU code scores 8 queries per pass over the corpus, the same as gpu-batched, so batched comparisons are fair.
 
 ### Correctness
 
@@ -242,9 +246,9 @@ Baseline configuration: N = 10⁵, D = 384, B = 1, K = 10. One factor varies at 
 | ID | Experiment | Values | Tests |
 | --- | --- | --- | --- |
 | E1 | Verification of all backends | Section 6 | Correctness |
-| E2 | Problem size | N = 10³, 10⁴, 10⁵, 10⁶, 2×10⁶ at B = 1 and 64; cpu-scalar, cpu-simd, cpu-openmp, gpu-coalesced, gpu-topk | H1, scalability |
-| E3 | Batch size with time breakdown | B = 1, 8, 64, 256 at N = 10⁶; gpu-coalesced vs gpu-topk | H3, transfer cost |
-| E4 | Kernel variants | gpu-basic, gpu-coalesced, gpu-topk at N = 10⁶, B = 64 | H2 |
+| E2 | Problem size | N = 10³, 10⁴, 10⁵, 10⁶, 2×10⁶ at B = 1 and 64; cpu-scalar, cpu-simd, cpu-openmp, gpu-coalesced, gpu-topk, gpu-batched | H1, scalability |
+| E3 | Batch size with time breakdown | B = 1, 8, 64, 256 at N = 10⁶; gpu-coalesced, gpu-topk, gpu-batched | H3, transfer cost |
+| E4 | Kernel variants | gpu-basic, gpu-coalesced, gpu-topk, gpu-batched at N = 10⁶, B = 64 | H2 |
 | E5 | GPU block size | 64, 128, 256, 512 with gpu-coalesced | Execution configuration |
 | E6 | CPU strong scaling | Threads 1, 2, 4 (Kaggle); 1, 2, 4, 8, 10 (M4) at fixed N = 10⁶ | Parallel efficiency |
 | E7 | CPU weak scaling | N = 2.5×10⁵ per thread, same thread counts | Weak scaling |
@@ -292,14 +296,14 @@ GPU "efficiency" is reported as roofline attainment rather than speedup divided 
 | --- | --- | --- |
 | Nov 30 | M0 Setup | Repo skeleton, Makefile, `make_data.py`; `make cpu` works on the Mac; a trivial kernel runs on Kaggle |
 | Dec 1–2 | M1 CPU | cpu-scalar, cpu-simd, cpu-openmp pass `verify.py`; AddressSanitizer build is clean |
-| Dec 3–4 | M2 GPU | gpu-basic, gpu-coalesced, gpu-topk pass verification and `compute-sanitizer` |
+| Dec 3–4 | M2 GPU | gpu-basic, gpu-coalesced, gpu-topk, gpu-batched pass verification and `compute-sanitizer` |
 | Dec 5 | M3 Distributed | `mpi_search.py` passes verification on the Mac; tried on Kaggle 2×T4 |
 | Dec 5–7 | M4 Experiments | E1–E9 collected, headline runs repeated in a second Kaggle session, figures drawn |
 | Dec 5–7 | M5 Security demo | Built on the Mac in parallel with Kaggle runs; test set evaluated once |
 | Dec 8–9 | M6 Report | Paper written in the course template; README reproduction steps tested from a fresh clone |
 | Dec 10 | Submit | Final check and submission |
 
-**If time runs short, cut in this order:** gpu-batched, block-size sweep (E5), GPU ranks in E8 (keep CPU ranks), embedding throughput sweep. Verification, the sequential baseline, OpenMP, the CUDA kernels and the size/batch experiments are never cut.
+**If time runs short, cut in this order:** block-size sweep (E5), GPU ranks in E8 (keep CPU ranks), embedding throughput sweep. Verification, the sequential baseline, OpenMP, the CUDA kernels and the size/batch experiments are never cut.
 
 ## 12. Testing
 
@@ -307,7 +311,7 @@ GPU "efficiency" is reported as roofline attainment rather than speedup divided 
 | --- | --- | --- |
 | Numerical and edge cases | `verify.py` | After every code change |
 | CPU memory safety | ASan + UBSan build | After M1 |
-| GPU memory safety | `compute-sanitizer --tool memcheck` | Each new kernel |
+| GPU memory safety | `compute-sanitizer` memcheck, racecheck, synccheck | Each new kernel |
 | Timing sanity | Kernel time grows roughly linearly with N and never exceeds search time | First experiment run |
 | Security pipeline | Hand-labelled documents with expected flags | M5 |
 | Reproduction | Fresh clone runs the smoke-size experiment and redraws figures | Before submission |
@@ -318,14 +322,14 @@ On the Mac, GPU checks report as skipped, never as passed.
 
 | Risk | Mitigation |
 | --- | --- |
-| Tight deadline | Fixed cut order; experiments start Dec 5 even if gpu-batched isn't done |
+| Tight deadline | Fixed cut order (Section 11) |
 | Kaggle GPU quota or session loss | Resumable experiment script; smoke runs before full sweeps |
 | OpenMP / compiler differences between Mac and Kaggle | Solved in M0, versions recorded |
 | MPI setup on Kaggle | Fallback to CPU-rank study on the Mac |
 | Noisy shared cloud hosts | Repetitions, IQR, second session |
 | Kaggle CPU is small (likely 2 physical cores / 4 threads) | CPU scaling also run on the M4, labelled as a separate platform |
 
-**Known weaknesses to state in the report:** no tiled multi-query kernel unless gpu-batched is finished; the CPU baseline is hand-written rather than a tuned BLAS; exact search on one older GPU says nothing about approximate indexes or newer hardware; a self-written attack set will look easier than real attacks.
+**Known weaknesses to state in the report:** the GPU kernels are hand-written rather than cuBLAS matrix multiplication; the CPU baseline is hand-written rather than a tuned BLAS; exact search on one older GPU says nothing about approximate indexes or newer hardware; a self-written attack set will look easier than real attacks.
 
 ## 14. Report outline (course template)
 
@@ -335,12 +339,12 @@ The paper follows `docs/course_material/Guidelines.docx`.
 | --- | --- | --- |
 | Abstract | ≤ 150 words, no abbreviations or citations | Problem, method, main measured speedups and detection result |
 | I. Introduction | 1–2 pages | RAG retrieval cost and prompt-injection risk; background on similarity search and CUDA memory; contributions |
-| II. Methods | 2–3 pages | Baselines, OpenMP, CUDA kernels (gpu-basic, gpu-coalesced, gpu-topk), MPI sharding, detector, datasets, repository link |
+| II. Methods | 2–3 pages | Baselines, OpenMP, CUDA kernels (gpu-basic, gpu-coalesced, gpu-topk, gpu-batched), MPI sharding, detector, datasets, repository link |
 | III. Results | 2–3 pages | Setup table; runtime vs N; speedup; time breakdown vs B; strong/weak scaling; MPI overhead; security metrics table |
 | IV. Conclusions | ½ page | Verdict on H1–H4, when the GPU isn't worth it, future work |
 | References | — | Course reference format |
 
-Target figures for the paper (4): runtime vs N (log-log), time breakdown vs B (gpu-coalesced vs gpu-topk), CPU strong + weak scaling, MPI strong scaling with communication share. Tables: environment, kernel variants with roofline attainment, security results.
+Target figures for the paper (4): runtime vs N (log-log), time breakdown vs B (gpu-coalesced, gpu-topk, gpu-batched), CPU strong + weak scaling, MPI strong scaling with communication share. Tables: environment, kernel variants with roofline attainment, security results.
 
 ## References
 

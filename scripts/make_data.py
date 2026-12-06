@@ -2,15 +2,14 @@
 
 Vectors are drawn from a standard normal distribution and L2-normalized,
 which places them uniformly on the unit sphere. Output files are raw
-row-major float32 with no header; the shape is recorded in a JSON file
-next to them.
+row-major float32 with no header; the search programs take the shape on
+the command line and check it against the file size.
 
 Example:
     python scripts/make_data.py --n 100000 --d 384 --b 64 --out data/n1e5_d384
 """
 
 import argparse
-import json
 import os
 
 import numpy as np
@@ -51,10 +50,6 @@ def main():
 
     write_unit_vectors(os.path.join(a.out, "corpus.bin"), a.n, a.d, corpus_rng)
     write_unit_vectors(os.path.join(a.out, "queries.bin"), a.b, a.d, query_rng)
-
-    meta = {"n": a.n, "d": a.d, "b": a.b, "seed": a.seed, "dtype": "float32", "layout": "row-major", "chunk_rows": CHUNK_ROWS}
-    with open(os.path.join(a.out, "meta.json"), "w") as f:
-        json.dump(meta, f, indent=2)
 
     gb = (a.n + a.b) * a.d * 4 / 1e9
     print(f"wrote {a.out}: corpus {a.n}x{a.d}, queries {a.b}x{a.d}, {gb:.3f} GB")

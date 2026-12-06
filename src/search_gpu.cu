@@ -6,20 +6,21 @@
 //                  shared memory, top-K on the host
 //   gpu-topk       gpu-coalesced scoring, then a second kernel selects top-K candidates on the GPU,
 //                  so only a few candidates per query are copied back (K <= 32)
+//   gpu-batched    gpu-topk, but each thread scores its document against 8 queries,
+//                  so the corpus is read once per 8 queries instead of once per query
 //
 // Usage:
-//   search_gpu --backend gpu-basic|gpu-coalesced|gpu-topk --corpus FILE --queries FILE
-//              --n N --d D --b B [--k 10] [--block 256] [--device 0]
+//   search_gpu --backend gpu-basic|gpu-coalesced|gpu-topk|gpu-batched --corpus FILE --queries FILE
+//              --n N --d D --b B [--k 10] [--block 256]
 //              [--warmup 5] [--reps 20] [--out-ids FILE] [--out-scores FILE]
 //
 // stdout: one CSV header line, then one line per measured repetition.
 // Columns (milliseconds): init = first CUDA call; upload = layout change,
 // allocation and corpus copy; h2d = query copy; score = scoring kernel;
-// topk = selection kernel (gpu-topk only); d2h = copy of scores or candidates back;
+// topk = selection kernel (gpu-topk and gpu-batched); d2h = copy of scores or candidates back;
 // host_select = top-K or merge on the CPU; search = h2d through final IDs.
 
 #include <cuda_runtime.h>
-#include <omp.h>
 
 #include "common.h"
 #include "cpu_backends.h"
@@ -76,8 +77,48 @@ __global__ void score_coalesced(const float* __restrict__ corpusT, const float* 
     scores[q * n + i] = s;
 }
 
+// gpu-batched: same memory layout as gpu-coalesced, but grid y is a group of
+// QB queries and each thread scores its document against all of them. Every
+// corpus value read from global memory is used QB times instead of once,
+// the same reuse the CPU versions get from scoring 8 queries per pass.
+// The sums are added in the same order as gpu-coalesced, so the scores are
+// identical.
+constexpr int QB = 8;
+
+__global__ void score_batched(const float* __restrict__ corpusT, const float* __restrict__ queries,
+                              float* __restrict__ scores, int n, int d, int b) {
+    // The group's queries are stored interleaved, qs[j * QB + q], so the 8
+    // values needed for dimension j sit next to each other and are read as
+    // two float4 (16-byte) loads. float4 also gives the 16-byte alignment.
+    extern __shared__ float4 qs4[];  // d * QB floats, size set at launch
+    float* qs = reinterpret_cast<float*>(qs4);
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int q0 = blockIdx.y * QB;
+    const int nq = min(QB, b - q0);  // the last group can have fewer queries
+
+    // Missing queries in the last group are filled with zeros and never written.
+    for (int t = threadIdx.x; t < d * QB; t += blockDim.x) {
+        const int j = t / QB, q = t % QB;
+        qs[t] = q < nq ? queries[(size_t)(q0 + q) * d + j] : 0.0f;
+    }
+    __syncthreads();
+
+    if (i >= (size_t)n) return;
+    float s[QB] = {};
+    for (int j = 0; j < d; ++j) {
+        const float x = corpusT[(size_t)j * n + i];
+        const float4 a = qs4[2 * j], c = qs4[2 * j + 1];
+        s[0] += a.x * x; s[1] += a.y * x; s[2] += a.z * x; s[3] += a.w * x;
+        s[4] += c.x * x; s[5] += c.y * x; s[6] += c.z * x; s[7] += c.w * x;
+    }
+    // Fully unrolled, so s[] stays in registers.
+#pragma unroll
+    for (int q = 0; q < QB; ++q)
+        if (q < nq) scores[(size_t)(q0 + q) * n + i] = s[q];
+}
+
 // ---------------------------------------------------------------------------
-// gpu-topk: top-K selection on the GPU.
+// gpu-topk and gpu-batched: top-K selection on the GPU.
 // Grid: x = chunk of documents, y = query. Each block finds the top K of its
 // chunk; the host merges the per-chunk lists (a few thousand candidates
 // instead of N scores per query).
@@ -177,22 +218,25 @@ int main(int argc, char** argv) {
     const int b = (int)args.num("--b");
     const int k = (int)args.num("--k", 10);
     const int block = (int)args.num("--block", 256);
-    const int device = (int)args.num("--device", 0);
     const int warmup = (int)args.num("--warmup", 5);
     const int reps = (int)args.num("--reps", 20);
     const std::string out_ids = args.str("--out-ids", "");
     const std::string out_scores = args.str("--out-scores", "");
 
-    if (backend != "gpu-basic" && backend != "gpu-coalesced" && backend != "gpu-topk") {
-        std::fprintf(stderr, "--backend must be gpu-basic, gpu-coalesced or gpu-topk\n");
+    if (backend != "gpu-basic" && backend != "gpu-coalesced" && backend != "gpu-topk" &&
+        backend != "gpu-batched") {
+        std::fprintf(stderr, "--backend must be gpu-basic, gpu-coalesced, gpu-topk or gpu-batched\n");
         return 2;
     }
+    const bool transposed = backend != "gpu-basic";
+    const bool batched = backend == "gpu-batched";
+    const bool use_tk = backend == "gpu-topk" || batched;
     if (k < 1 || k > n) {
         std::fprintf(stderr, "k must be in [1, n]\n");
         return 2;
     }
-    if (backend == "gpu-topk" && k > TK_MAX_K) {
-        std::fprintf(stderr, "gpu-topk supports k <= %d\n", TK_MAX_K);
+    if (use_tk && k > TK_MAX_K) {
+        std::fprintf(stderr, "%s supports k <= %d\n", backend.c_str(), TK_MAX_K);
         return 2;
     }
     if (block < 32 || block > 1024 || block % 32 != 0 || reps < 1 || warmup < 0) {
@@ -210,7 +254,6 @@ int main(int argc, char** argv) {
 
     // ---- initialization (timed separately, not part of search) ------------
     auto t0 = Clock::now();
-    CUDA_CHECK(cudaSetDevice(device));
     CUDA_CHECK(cudaFree(0));  // forces context creation
     const double init_ms = ms_since(t0);
 
@@ -218,15 +261,21 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemGetInfo(&free_before, &total_mem));
 
     t0 = Clock::now();
-    const bool transposed = backend != "gpu-basic";
     if (transposed) {
-        // corpusT[j * n + i] = corpus[i * d + j]
+        // corpusT[j * n + i] = corpus[i * d + j]. Done for 32 documents at a
+        // time: their rows (48 KB at d = 384) stay in cache while each
+        // dimension j writes 32 consecutive floats. Groups are split across
+        // OpenMP threads.
         std::vector<float> ct((size_t)n * d);
-        for (size_t i = 0; i < (size_t)n; ++i)
-            for (size_t j = 0; j < (size_t)d; ++j) ct[j * n + i] = corpus[i * d + j];
+        constexpr int T = 32;
+#pragma omp parallel for schedule(static)
+        for (int i0 = 0; i0 < n; i0 += T) {
+            const int i1 = std::min(i0 + T, n);
+            for (int j = 0; j < d; ++j)
+                for (int i = i0; i < i1; ++i) ct[(size_t)j * n + i] = corpus[(size_t)i * d + j];
+        }
         corpus.swap(ct);
     }
-    const bool use_tk = backend == "gpu-topk";
     const int chunks = (n + TK_CHUNK - 1) / TK_CHUNK;
     const size_t n_scores = (size_t)b * n;
     const size_t n_cand = (size_t)b * chunks * k;
@@ -260,15 +309,16 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMallocHost(&h_scores, n_scores * sizeof(float)));
     }
 
-    cudaEvent_t ev[6];
+    cudaEvent_t ev[5];
     for (auto& e : ev) CUDA_CHECK(cudaEventCreate(&e));
 
-    const dim3 score_grid((n + block - 1) / block, b);
+    // Grid y: one row of blocks per query, or per group of QB queries.
+    const dim3 score_grid((n + block - 1) / block, batched ? (b + QB - 1) / QB : b);
     const dim3 tk_grid(chunks, b);
     std::vector<Hit> results((size_t)b * k);
 
-    std::fprintf(stderr, "backend %s, n %d, d %d, b %d, k %d, block %d, device %d\n",
-                 backend.c_str(), n, d, b, k, block, device);
+    std::fprintf(stderr, "backend %s, n %d, d %d, b %d, k %d, block %d\n",
+                 backend.c_str(), n, d, b, k, block);
     std::printf("backend,n,d,b,k,block,rep,init_ms,upload_ms,gpu_mem_mb,"
                 "h2d_ms,score_ms,topk_ms,d2h_ms,host_select_ms,search_ms\n");
 
@@ -282,7 +332,9 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpy(d_queries, h_queries, (size_t)b * d * sizeof(float),
                               cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaEventRecord(ev[1]));
-        if (transposed)
+        if (batched)
+            score_batched<<<score_grid, block, d * QB * sizeof(float)>>>(d_corpus, d_queries, d_scores, n, d, b);
+        else if (transposed)
             score_coalesced<<<score_grid, block, d * sizeof(float)>>>(d_corpus, d_queries, d_scores, n, d);
         else
             score_basic<<<score_grid, block>>>(d_corpus, d_queries, d_scores, n, d);
@@ -303,7 +355,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaEventSynchronize(ev[4]));
 
         // Host side: full top-K over N scores (gpu-basic, gpu-coalesced) or merge of the
-        // per-chunk candidate lists (gpu-topk). Same ordering rule either way.
+        // per-chunk candidate lists (gpu-topk, gpu-batched). Same ordering rule either way.
         auto t_sel = Clock::now();
         for (int q = 0; q < b; ++q) {
             std::vector<Hit> top;
