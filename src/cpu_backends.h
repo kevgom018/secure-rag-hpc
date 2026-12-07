@@ -25,3 +25,16 @@ void score_omp(const float* corpus, size_t n, size_t d, const float* queries, si
 // merged at the end. The merge uses the same ordering as select_scalar, so the
 // result does not depend on the thread count.
 std::vector<Hit> select_omp(const float* row, size_t n, size_t k);
+
+// Queries scored per pass over the corpus.
+constexpr size_t kQueryBlock = 8;
+
+// Full search, used by search_cpu and by libsearch.so: the b queries are
+// processed in blocks of kQueryBlock, each block scored and then reduced to
+// its top k. use_omp picks score_omp/select_omp over the scalar versions.
+// scores is a work buffer of kQueryBlock * n floats; results gets b x k hits,
+// best first. Time spent scoring and selecting is added to score_ms and
+// select_ms.
+void cpu_search(bool use_omp, const float* corpus, size_t n, size_t d, const float* queries,
+                size_t b, size_t k, float* scores, Hit* results, double& score_ms,
+                double& select_ms);

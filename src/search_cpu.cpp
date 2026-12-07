@@ -19,9 +19,6 @@
 #include "common.h"
 #include "cpu_backends.h"
 
-// Queries scored per pass over the corpus.
-static const size_t kQueryBlock = 8;
-
 int main(int argc, char** argv) {
     Args args{argc, argv};
     const std::string backend = args.str("--backend");
@@ -75,27 +72,8 @@ int main(int argc, char** argv) {
     for (int rep = -warmup; rep < reps; ++rep) {
         double score_ms = 0.0, select_ms = 0.0;
         auto t_search = Clock::now();
-
-        for (size_t q0 = 0; q0 < b; q0 += kQueryBlock) {
-            const size_t qb = std::min(kQueryBlock, b - q0);
-            const float* qptr = queries.data() + q0 * d;
-
-            auto t = Clock::now();
-            if (use_omp)
-                score_omp(corpus.data(), n, d, qptr, qb, scores.data());
-            else
-                score_scalar(corpus.data(), n, d, qptr, qb, scores.data());
-            score_ms += ms_since(t);
-
-            t = Clock::now();
-            for (size_t q = 0; q < qb; ++q) {
-                const float* row = scores.data() + q * n;
-                std::vector<Hit> top = use_omp ? select_omp(row, n, k) : select_scalar(row, n, k);
-                std::copy(top.begin(), top.end(), results.begin() + (q0 + q) * k);
-            }
-            select_ms += ms_since(t);
-        }
-
+        cpu_search(use_omp, corpus.data(), n, d, queries.data(), b, k, scores.data(),
+                   results.data(), score_ms, select_ms);
         double search_ms = ms_since(t_search);
         if (rep >= 0)
             std::printf("%s,%zu,%zu,%zu,%zu,%d,%d,%.4f,%.4f,%.4f\n", backend.c_str(), n, d, b, k,

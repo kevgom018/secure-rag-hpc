@@ -11,9 +11,11 @@ Acceptance (see docs/plan.md, section 6):
   * no duplicate IDs, scores in non-increasing order
   * repeated runs give identical results; cpu-simd and cpu-openmp give identical results;
     gpu-topk and gpu-batched give the same results as gpu-coalesced (same sums,
-    added in the same order)
+    added in the same order); the MPI version gives the same results as the
+    single-process version it runs on each shard
 
-GPU backends are reported as SKIPPED when bin/search_gpu is not built.
+GPU backends are reported as SKIPPED when bin/search_gpu is not built, and
+the MPI version when bin/libsearch.so, mpiexec or mpi4py is missing.
 gpu-topk and gpu-batched support K <= 32, so cases with larger K skip them.
 
 Usage:
@@ -21,6 +23,7 @@ Usage:
 """
 
 import argparse
+import importlib.util
 import itertools
 import os
 import shutil
@@ -37,6 +40,8 @@ from make_data import write_unit_vectors  # noqa: E402  (same generator as the e
 
 CPU_BIN = os.path.join(ROOT, "bin", "search_cpu")
 GPU_BIN = os.path.join(ROOT, "bin", "search_gpu")
+LIB = os.path.join(ROOT, "bin", "libsearch.so")
+MPI_SCRIPT = os.path.join(ROOT, "scripts", "mpi_search.py")
 WORK = os.path.join(ROOT, "data", "verify")  # temporary test data, deleted at the end
 
 # Tolerances. A float32 dot product of unit vectors can be off by about
@@ -67,6 +72,8 @@ def backends():
     threads) and 4 threads (even), to catch mistakes in how work is divided.
     gpu-coalesced also runs with blocks of 64 and 512 threads, so the shared-memory query
     load is tested with fewer and more threads than the query has elements.
+    The MPI version runs with 2 and 3 ranks (3 splits unevenly, and small
+    cases leave some ranks with no documents at all), one thread per rank.
     """
     cpu = [("cpu-scalar", CPU_BIN, ["--backend", "cpu-scalar"], None),
            ("cpu-simd", CPU_BIN, ["--backend", "cpu-simd"], None),
@@ -78,7 +85,14 @@ def backends():
            ("gpu-coalesced-b512", GPU_BIN, ["--backend", "gpu-coalesced", "--block", "512"], None),
            ("gpu-topk", GPU_BIN, ["--backend", "gpu-topk"], TK_MAX_K),
            ("gpu-batched", GPU_BIN, ["--backend", "gpu-batched"], TK_MAX_K)]
-    return cpu, gpu
+
+    def mpi(label, ranks, backend, max_k):
+        # The program is mpiexec; the Python script and its options are arguments.
+        return (label, "mpiexec", ["-n", str(ranks), "--oversubscribe", sys.executable,
+                                   MPI_SCRIPT, "--backend", backend], max_k)
+    mpi_cpu = [mpi("mpi-cpu-r2", 2, "cpu-openmp", None), mpi("mpi-cpu-r3", 3, "cpu-openmp", None)]
+    mpi_gpu = [mpi("mpi-gpu-r2", 2, "gpu-batched", TK_MAX_K)]
+    return cpu, gpu, mpi_cpu, mpi_gpu
 
 
 def reference(corpus, queries, k):
@@ -209,12 +223,17 @@ def main():
 
     # GPU backends are only tested if the GPU program has been built, which
     # happens on Kaggle. On the Mac they are listed as SKIPPED, never PASS.
-    cpu, gpu = backends()
+    # The MPI version needs the library, an MPI launcher and mpi4py.
+    cpu, gpu, mpi_cpu, mpi_gpu = backends()
     have_gpu = os.path.exists(GPU_BIN)
-    active = cpu + (gpu if have_gpu else [])
+    have_mpi = (os.path.exists(LIB) and shutil.which("mpiexec") is not None
+                and importlib.util.find_spec("mpi4py") is not None)
+    active = (cpu + (gpu if have_gpu else []) + (mpi_cpu if have_mpi else [])
+              + (mpi_gpu if have_mpi and have_gpu else []))
     tallies = {label: Tally() for label, _, _, _ in active}
     determinism = []      # (case, cpu-simd == cpu-openmp, cpu-openmp repeat identical)
     gpu_determinism = []  # (case, gpu-topk/gpu-batched == gpu-coalesced, gpu-coalesced repeat identical, gpu-basic == gpu-coalesced)
+    mpi_same = []         # (case, every MPI run == the single-process version it uses)
 
     # ---- build the list of test cases -------------------------------------
     # Every combination of N, D and B from the grid, each with K = 1, 10 and N
@@ -278,6 +297,16 @@ def main():
                        all(np.array_equal(x, y) for x, y in zip(outputs["gpu-basic"], outputs["gpu-coalesced"])))
             gpu_determinism.append((name, tk_same, same_repeat, v0_same))
 
+        # MPI. Each shard is searched with exactly the per-document arithmetic
+        # of the single-process version (one thread per rank, so cpu-simd's),
+        # so merging the shards must reproduce its output bit for bit.
+        pairs = [("mpi-cpu-r2", "cpu-simd"), ("mpi-cpu-r3", "cpu-simd"),
+                 ("mpi-gpu-r2", "gpu-batched")]
+        pairs = [(m, s) for m, s in pairs if m in outputs and s in outputs]
+        if pairs:
+            mpi_same.append((name, all(np.array_equal(x, y) for m, s in pairs
+                                       for x, y in zip(outputs[m], outputs[s]))))
+
     # Inputs that are not unit length must be rejected, because the programs
     # rely on the dot product being equal to cosine similarity.
     bad_dir, corpus, queries = make_case("non_unit", 10, 16, 1, seed=99)
@@ -285,6 +314,9 @@ def main():
     rejected = run_backend(CPU_BIN, ["--backend", "cpu-scalar"], bad_dir, 10, 16, 1, 1, "bad")[2] is not None
     if have_gpu:
         rejected &= run_backend(GPU_BIN, ["--backend", "gpu-coalesced"], bad_dir, 10, 16, 1, 1, "bad-gpu")[2] is not None
+    if have_mpi:
+        _, binary, extra, _ = mpi_cpu[0]
+        rejected &= run_backend(binary, extra, bad_dir, 10, 16, 1, 1, "bad-mpi")[2] is not None
 
     shutil.rmtree(WORK, ignore_errors=True)
 
@@ -297,7 +329,7 @@ def main():
     print(f"{'backend':<18} {'cases':>5} {'max err':>10} {'mean err':>10} "
           f"{'excused':>8} {'result':>8}")
     rows = []
-    for label, _, _, _ in cpu + gpu:
+    for label, _, _, _ in cpu + gpu + mpi_cpu + mpi_gpu:
         if label not in tallies:
             print(f"{label:<18} {'-':>5} {'-':>10} {'-':>10} {'-':>8} {'SKIPPED':>8}")
             rows.append((label, 0, "", "", "", "SKIPPED"))
@@ -326,6 +358,12 @@ def main():
         print(f"gpu-basic == gpu-coalesced (info only): {'yes' if v0_same else 'no'}")
     else:
         print("GPU checks:                             SKIPPED (bin/search_gpu not built)")
+    if have_mpi:
+        mpi_ok = all(x[1] for x in mpi_same)
+        ok &= mpi_ok
+        print(f"MPI == single process bit for bit:      {'PASS' if mpi_ok else 'FAIL'}")
+    else:
+        print("MPI checks:                             SKIPPED (needs bin/libsearch.so, mpiexec, mpi4py)")
 
     # Show the first few failures per backend, enough to start debugging.
     for label in tallies:

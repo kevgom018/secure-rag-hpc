@@ -113,12 +113,14 @@ requirements.txt
 src/
   common.h           argument parsing, file I/O, timing
   topk.h             top-K selection shared by every version
-  cpu_backends.h     CPU scoring and selection functions
+  cpu_backends.h     CPU scoring, selection and search functions
   cpu_scalar.cpp     cpu-scalar
   cpu_omp.cpp        cpu-simd, cpu-openmp
+  cpu_search.cpp     CPU search loop (query blocks of 8)
   search_cpu.cpp     CPU program
-  search_gpu.cu      gpu-basic, gpu-coalesced, gpu-topk, gpu-batched and host code
-  search_lib.cpp     C entry point for ctypes
+  gpu_backends.*     gpu-basic, gpu-coalesced, gpu-topk, gpu-batched kernels and host code
+  search_gpu.cu      GPU program
+  search_lib.cpp     C entry point for ctypes (libsearch.so)
 scripts/             make_data, verify, run_experiments, mpi_search, plot
 security/            make_docs, preprocess (C++/OpenMP), embed, detect, demo
 results/             CSV records and environment files
@@ -194,7 +196,7 @@ Float32 summation order differs between backends; for unit vectors the worst-cas
 
 ## 7. Distributed retrieval (MPI4Py)
 
-Each rank loads its contiguous slice of the corpus, runs local top-K with the CPU or GPU backend through `libsearch.so`, and rank 0 gathers B×K (ID, score) pairs per rank and merges them.
+Each rank loads its contiguous slice of the corpus, runs local top-K with the CPU or GPU backend through `libsearch.so`, and rank 0 gathers B×K (ID, score) pairs per rank and merges them. A shard smaller than K (or empty, when N is smaller than the rank count) pads its list, so every rank sends the same amount. Any document in the global top K is in its own shard's top K, so the merged result matches the single-process result exactly; `verify.py` checks this bit for bit with 2 and 3 ranks.
 
 - **GPU ranks:** 1 and 2 ranks on Kaggle's 2×T4, one GPU per rank.
 - **CPU ranks:** 1, 2, 4 ranks on the M4 (and on Kaggle, labelled separately).
