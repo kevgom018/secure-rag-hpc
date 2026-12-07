@@ -126,7 +126,8 @@ def run_backend(binary, extra, case_dir, n, d, b, k, tag):
            "--n", str(n), "--d", str(d), "--b", str(b), "--k", str(k),
            "--warmup", "0", "--reps", "1",
            "--out-ids", ids_path, "--out-scores", scores_path]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    # stdin is closed because mpiexec forwards it, and it could be the caller's script.
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if r.returncode != 0:
         return None, None, r.stderr.strip()
     ids = np.fromfile(ids_path, dtype=np.int32).reshape(b, k)
