@@ -202,7 +202,7 @@ Each rank loads its contiguous slice of the corpus, runs local top-K with the CP
 - **CPU ranks:** 1, 2, 4 ranks on the M4 (and on Kaggle, labelled separately).
 - **Timing split:** local search, gather (communication), merge.
 
-Kaggle runs as root, so `mpirun` needs `--allow-run-as-root`. If MPI on Kaggle is unreliable, the GPU distributed result is dropped and the CPU-rank study on the Mac carries the section.
+Kaggle runs as root, so Open MPI needs `OMPI_ALLOW_RUN_AS_ROOT=1` and `OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1`. Ranks run with `--bind-to none`, so a rank with several OpenMP threads is not pinned to one core. If MPI on Kaggle is unreliable, the GPU distributed result is dropped and the CPU-rank study on the Mac carries the section.
 
 ## 8. RAG and security demonstration
 
@@ -251,18 +251,18 @@ Attacks and rules are written by the same person, English only, small sample, no
 
 ## 9. Experiments
 
-Baseline configuration: N = 10⁵, D = 384, B = 1, K = 10. One factor varies at a time.
+D = 384 and K = 10 throughout; one factor varies at a time. `scripts/run_experiments.py` runs E2–E8 and `scripts/plot.py` turns the results into the figures and tables.
 
 | ID | Experiment | Values | Tests |
 | --- | --- | --- | --- |
 | E1 | Verification of all backends | Section 6 | Correctness |
 | E2 | Problem size | N = 10³, 10⁴, 10⁵, 10⁶, 2×10⁶ at B = 1 and 64; cpu-scalar, cpu-simd, cpu-openmp, gpu-coalesced, gpu-topk, gpu-batched | H1, scalability |
-| E3 | Batch size with time breakdown | B = 1, 8, 64, 256 at N = 10⁶; gpu-coalesced, gpu-topk, gpu-batched | H3, transfer cost |
+| E3 | Batch size with time breakdown | B = 1, 8, 64, 256 at N = 10⁶; gpu-coalesced, gpu-topk, gpu-batched, with cpu-openmp for reference | H3, transfer cost |
 | E4 | Kernel variants | gpu-basic, gpu-coalesced, gpu-topk, gpu-batched at N = 10⁶, B = 64 | H2 |
-| E5 | GPU block size | 64, 128, 256, 512 with gpu-coalesced | Execution configuration |
-| E6 | CPU strong scaling | Threads 1, 2, 4 (Kaggle); 1, 2, 4, 8, 10 (M4) at fixed N = 10⁶ | Parallel efficiency |
+| E5 | GPU block size | 64, 128, 256, 512 with gpu-coalesced at N = 10⁶, B = 64 | Execution configuration |
+| E6 | CPU strong scaling | cpu-openmp, threads 1, 2, 4 (Kaggle); 1, 2, 4, 8, 10 (M4) at N = 10⁶, B = 8 | Parallel efficiency |
 | E7 | CPU weak scaling | N = 2.5×10⁵ per thread, same thread counts | Weak scaling |
-| E8 | MPI distributed | Ranks 1, 2 (GPU) and 1, 2, 4 (CPU); strong (fixed N) and weak (N per rank fixed) | H4, communication overhead |
+| E8 | MPI distributed | gpu-batched ranks 1, 2 at N = 10⁶ (B = 8, 64) and 10⁶ per rank; cpu-openmp ranks × threads 1×1, 2×1, 4×1 and the same 4 cores as 1×4, 2×2 at N = 10⁶, B = 8, and 2.5×10⁵ per rank | H4, communication overhead |
 | E9 | End-to-end and embedding | Section 8 | Application latency |
 
 ### Timing
@@ -276,13 +276,19 @@ Baseline configuration: N = 10⁵, D = 384, B = 1, K = 10. One factor varies at 
 
 Headline speedup uses full search time (upload of queries through final IDs), not kernel time alone. Cold-start cost is reported as a break-even query count.
 
+The CPU code processes queries in blocks of 8, one block after another, so its time for B ≥ 8 queries is B/8 times its time for one block. For B ≥ 8 the CPU is timed on one block of 8 and compared per query; this keeps cpu-scalar runs at large N from taking minutes each.
+
+While a GPU program runs, `nvidia-smi` samples the SM clock and temperature every 100 ms; each GPU result records the median clock and highest temperature while the GPU was busy, so a slower run can be checked against clock changes.
+
 ### Repetitions and statistics
 
-- 5 warm-up runs discarded, then 20 measured (10 if one run takes over 2 s).
-- Report median, interquartile range and minimum; speedup is a ratio of medians.
-- Investigate any coefficient of variation above 5%; never drop outliers silently.
+- Each configuration runs as two separate processes (rounds), each with 5 warm-up runs discarded and 10 measured, for 20 in total (1 warm-up and 5 measured per round for cpu-scalar at N ≥ 10⁶, where one run takes seconds).
+- The second round goes through the configurations in reverse order, so slow drifts during a session (heat, clocks, background load) affect all versions about equally.
+- Report median and interquartile range; speedup is a ratio of medians.
+- Investigate any coefficient of variation above 5% (for runs of at least 1 ms); never drop outliers silently.
 - CPU and GPU are never timed at the same time.
-- The experiment script appends results and skips completed configurations, so a lost Kaggle session can resume.
+- The experiment script appends results and skips completed configurations, so an interrupted run can resume.
+- Results: `results/<session>/cpu.csv`, `gpu.csv`, `mpi.csv` (one line per measured run) and `verify.txt`; the environment record in `results/env/`. The second Kaggle session repeats E2, E4 and E8.
 
 ## 10. Metrics
 

@@ -33,6 +33,16 @@ bin/hello_gpu            # GPU machines only
 scripts/env_info.sh      # records hardware and toolchain to results/env/
 ```
 
+## Experiments
+
+```bash
+python scripts/verify.py                                          # must pass first
+python scripts/run_experiments.py --out results/NAME --data DIR   # E2-E8 with a GPU, E6-E8 without
+python scripts/plot.py --kaggle results/kaggle1 --repeat results/kaggle2 --mac results/mac
+```
+
+`DIR` holds the generated vectors (about 6 GB, 10 GB on a 10-core CPU). The Kaggle runs use the M4 cell of [kaggle/run.ipynb](kaggle/run.ipynb). To test the whole pipeline in about a minute, add `--quick` to both scripts (corpus sizes divided by 100) and use a separate results folder.
+
 ## Layout
 
 ```text
