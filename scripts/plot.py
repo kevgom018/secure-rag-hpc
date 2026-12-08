@@ -60,7 +60,9 @@ def one(df, **kw):
 
 
 def f(x, digits=3):
-    return "-" if x is None or (isinstance(x, float) and math.isnan(x)) else f"{x:.{digits}g}"
+    if x is None or (isinstance(x, float) and math.isnan(x)):
+        return "-"
+    return f"{x:.0f}" if abs(x) >= 10**digits else f"{x:.{digits}g}"
 
 
 def table(title, header, rows, note=""):
