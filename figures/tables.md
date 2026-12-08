@@ -73,6 +73,11 @@ GPU SM clock while busy, across GPU configurations: min 638, median 1009, max 14
 | Kaggle | 1 | 465 | 1 | 1 | 1 |
 | Kaggle | 2 | 238 | 1.95 | 0.976 | 0.955 |
 | Kaggle | 4 | 163 | 2.84 | 0.711 | 0.71 |
+| Apple M4 | 1 | 147 | 1 | 1 | 1 |
+| Apple M4 | 2 | 75 | 1.96 | 0.981 | 0.976 |
+| Apple M4 | 4 | 38.2 | 3.85 | 0.963 | 0.964 |
+| Apple M4 | 8 | 31.2 | 4.72 | 0.591 | 0.651 |
+| Apple M4 | 10 | 27.7 | 5.32 | 0.532 | 0.574 |
 
 
 ### MPI (E8)
@@ -91,6 +96,13 @@ GPU SM clock while busy, across GPU configurations: min 638, median 1009, max 14
 | Kaggle | gpu-batched | 1 | 1 | 1000000 | 64 | 104 | 0.0116 | 0.0925 | 104 | 0.1 | 1 | - |
 | Kaggle | gpu-batched | 2 | 1 | 1000000 | 64 | 49.8 | 0.0174 | 0.125 | 50 | 0.28 | 2.08 | - |
 | Kaggle | gpu-batched | 2 | 1 | 2000000 | 64 | 104 | 0.0207 | 0.135 | 104 | 0.15 | - | 0.999 |
+| Apple M4 | cpu-openmp | 1 | 1 | 250000 | 8 | 36.9 | 0.004 | 0.0215 | 36.9 | 0.069 | 1 | - |
+| Apple M4 | cpu-openmp | 2 | 1 | 500000 | 8 | 37.5 | 0.006 | 0.0225 | 37.5 | 0.076 | - | 0.983 |
+| Apple M4 | cpu-openmp | 1 | 1 | 1000000 | 8 | 147 | 0.0055 | 0.027 | 147 | 0.022 | 1 | - |
+| Apple M4 | cpu-openmp | 1 | 4 | 1000000 | 8 | 38.2 | 0.006 | 0.026 | 38.3 | 0.084 | 3.85 | - |
+| Apple M4 | cpu-openmp | 2 | 1 | 1000000 | 8 | 75 | 0.008 | 0.0265 | 75 | 0.046 | 1.97 | - |
+| Apple M4 | cpu-openmp | 2 | 2 | 1000000 | 8 | 38.2 | 0.007 | 0.0285 | 38.2 | 0.093 | 3.86 | - |
+| Apple M4 | cpu-openmp | 4 | 1 | 1000000 | 8 | 38.2 | 0.008 | 0.025 | 38.3 | 0.086 | 3.85 | 0.964 |
 
 Speedup compares with 1 rank x 1 thread at the same N; weak efficiency compares with 1 rank holding N / ranks documents.
 
@@ -110,6 +122,7 @@ Speedup compares with 1 rank x 1 thread at the same N; weak efficiency compares 
 | Kaggle | gpu | backend=gpu-batched, n=2000000, b=64, block=256 | 210 | 5.6 |
 | Kaggle | gpu | backend=gpu-coalesced, n=10000, b=64, block=256 | 5.88 | 6.7 |
 | Kaggle | mpi | backend=cpu-openmp, ranks=2, threads=2, n=1000000, b=8 | 167 | 5.4 |
+| Apple M4 | mpi | backend=cpu-openmp, ranks=1, threads=1, n=1000000, b=8 | 147 | 6.0 |
 
 Runs under 1 ms are left out: at that scale scheduling jitter alone exceeds 5%.
 

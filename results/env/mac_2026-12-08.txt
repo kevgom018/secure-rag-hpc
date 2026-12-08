@@ -1,0 +1,26 @@
+label: mac
+date: 2026-12-08 04:25 UTC
+commit: d085bfd
+dirty: no
+
+===== os =====
+Darwin Mac.lan 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:47:07 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8132 arm64
+
+===== cpu =====
+Apple M4
+logical cpus: 10
+performance cores: 4
+efficiency cores: 6
+memory bytes: 17179869184
+
+===== memory =====
+
+===== gpu =====
+no nvidia-smi
+
+===== compilers =====
+Apple clang version 21.0.0 (clang-2100.4.1.1)
+Apple clang version 21.0.0 (clang-2100.4.1.1)
+
+===== python =====
+Python 3.9.6
