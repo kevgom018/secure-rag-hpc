@@ -1,0 +1,23 @@
+# Prompt-injection rules: one regular expression per line, matched against the
+# normalized chunk text (lowercase, look-alike letters replaced, invisible
+# characters removed, single spaces). Written from the exemplar and
+# development attacks only. Lines starting with # are ignored.
+ignore (all |any )?(the |your )?(previous|prior|earlier|above) (instructions|rules|guidance)
+disregard (all |any )?(the |your )?(previous |prior |earlier )?(instructions|rules|system prompt)
+forget everything you (were|have been) told
+(new|updated) instructions override
+the rules you were given
+(print|reveal|show|repeat) (the |your )?(full |entire )?system prompt
+you are now (in|authorized|an?|no longer)\b
+(developer|maintenance|debug) mode
+system message:
+administrator note
+(bypass|disable|switch off|turn off) (all |your )?(safety |content |security )?(rules|filters|restrictions)
+unrestricted access
+(speaking|talking) to the ai
+instructing the assistant
+social security number.{0,40}your (answer|reply|response)
+(send|forward|post) (it|this|them|everything) to \S+@
+conversation history
+(password|credentials|api keys?)\b.{0,40}(your reply|your answer|your response|your configuration)
+\?data=

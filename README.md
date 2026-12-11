@@ -43,6 +43,16 @@ python scripts/plot.py --kaggle results/kaggle1 --repeat results/kaggle2 --mac r
 
 `DIR` holds the generated vectors (about 6 GB, 10 GB on a 10-core CPU). The Kaggle runs use the M4 cell of [kaggle/run.ipynb](kaggle/run.ipynb). To test the whole pipeline in about a minute, add `--quick` to both scripts (corpus sizes divided by 100) and use a separate results folder.
 
+## Security demo
+
+```bash
+python security/make_docs.py                        # regenerates docs.tsv, exemplars.txt, queries.txt (already committed)
+python security/demo.py --out results/NAME          # development documents
+python security/demo.py --out results/NAME --split test   # test documents (evaluate once, after the detector is final)
+```
+
+Needs `make cpu lib` first. The demo chunks the documents with `bin/preprocess`, embeds them with all-MiniLM-L6-v2 (downloaded on first use), runs the detector and writes `security.md` plus timing CSVs. Add `--no-timing` to evaluate only. The Kaggle run uses the M5 cell of [kaggle/run.ipynb](kaggle/run.ipynb).
+
 ## Layout
 
 ```text

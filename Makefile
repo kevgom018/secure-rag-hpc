@@ -1,5 +1,5 @@
 # Build targets
-#   make cpu        CPU search program (macOS and Linux)
+#   make cpu        CPU search program and the security demo's preprocessing program (macOS and Linux)
 #   make gpu        GPU programs (needs nvcc; built on Kaggle)
 #   make lib        bin/libsearch.so for the MPI script (GPU backends included when nvcc exists)
 #   make asan       CPU program with AddressSanitizer + UndefinedBehaviorSanitizer
@@ -45,7 +45,7 @@ HAVE_NVCC := $(shell command -v $(NVCC) 2>/dev/null)
 
 all: cpu
 
-cpu: $(BIN)/search_cpu
+cpu: $(BIN)/search_cpu $(BIN)/preprocess
 
 gpu: $(BIN)/hello_gpu $(BIN)/search_gpu
 
@@ -69,6 +69,10 @@ $(OBJ)/search_cpu.o: src/search_cpu.cpp $(HEADERS) | $(OBJ)
 
 $(OBJ)/cpu_search.o: src/cpu_search.cpp $(HEADERS) | $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+# Security demo: text normalization, chunking and rule matching (OpenMP over documents).
+$(BIN)/preprocess: security/preprocess.cpp src/common.h | $(BIN)
+	$(CXX) $(CXXFLAGS) $(OMPFLAGS) -Isrc $< -o $@ $(OMPLIBS)
 
 # Sanitizer build: same sources and flags, lower optimization, debug info.
 ASAN_SRCS := src/search_cpu.cpp src/cpu_search.cpp src/cpu_scalar.cpp src/cpu_omp.cpp
