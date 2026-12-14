@@ -51,7 +51,7 @@ python security/demo.py --out results/NAME          # development documents
 python security/demo.py --out results/NAME --split test   # test documents (evaluate once, after the detector is final)
 ```
 
-Needs `make cpu lib` first. The demo chunks the documents with `bin/preprocess`, embeds them with all-MiniLM-L6-v2 (downloaded on first use), runs the detector and writes `security.md` plus timing CSVs. Add `--no-timing` to evaluate only. The Kaggle run uses the M5 cell of [kaggle/run.ipynb](kaggle/run.ipynb).
+Needs `make cpu lib` first. The demo chunks the documents with `bin/preprocess`, embeds them with all-MiniLM-L6-v2, scores them with a pretrained prompt-injection classifier (both downloaded on first use), runs the detector and writes `security.md` plus timing CSVs. Add `--no-timing` to evaluate only. The Kaggle run uses the M5 cell of [kaggle/run.ipynb](kaggle/run.ipynb).
 
 ## Layout
 

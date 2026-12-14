@@ -11,7 +11,9 @@
 //         ID and the last is its text (UTF-8).
 // --out:  one line per chunk, tab-separated: doc, chunk, start, end, rule, text.
 //         start and end are word offsets in the document (end exclusive); rule is
-//         the number of the first matching rule (1-based) or 0.
+//         the number of the first matching rule (1-based) or 0. Lines of the
+//         rules file that start with "allow " are exceptions: text they match
+//         is blanked out of the chunk before the rules are tried.
 // stdout: one CSV header line, then one line per measured repetition. Each
 //         repetition processes every document; the time excludes file I/O.
 
@@ -29,6 +31,10 @@ namespace {
 struct Chunk {
     int start, end, rule;
     std::string text;
+};
+
+struct Rules {
+    std::vector<std::regex> allow, match;
 };
 
 // Characters that display as nothing: zero-width space, non-joiner and joiner,
@@ -82,8 +88,7 @@ std::string normalize(const std::string& s) {
     return out;
 }
 
-std::vector<Chunk> process(const std::string& raw, const std::vector<std::regex>& rules, int size,
-                           int overlap) {
+std::vector<Chunk> process(const std::string& raw, const Rules& rules, int size, int overlap) {
     const std::string text = normalize(raw);
     std::vector<size_t> word_start;  // byte offset of each word in text
     for (size_t i = 0; i < text.size(); ++i)
@@ -95,8 +100,10 @@ std::vector<Chunk> process(const std::string& raw, const std::vector<std::regex>
         const int end = std::min(start + size, words);
         const size_t to = end < words ? word_start[end] - 1 : text.size();
         Chunk c{start, end, 0, text.substr(word_start[start], to - word_start[start])};
-        for (size_t r = 0; r < rules.size() && !c.rule; ++r)
-            if (std::regex_search(c.text, rules[r])) c.rule = (int)r + 1;
+        std::string checked = c.text;
+        for (const std::regex& a : rules.allow) checked = std::regex_replace(checked, a, " ");
+        for (size_t r = 0; r < rules.match.size() && !c.rule; ++r)
+            if (std::regex_search(checked, rules.match[r])) c.rule = (int)r + 1;
         chunks.push_back(std::move(c));
         if (end == words) break;
     }
@@ -129,9 +136,12 @@ int main(int argc, char** argv) {
     }
     omp_set_num_threads(threads);
 
-    std::vector<std::regex> rules;
-    for (const std::string& line : read_lines(rules_path))
-        if (!line.empty() && line[0] != '#') rules.emplace_back(line, std::regex::optimize);
+    Rules rules;
+    for (const std::string& line : read_lines(rules_path)) {
+        if (line.empty() || line[0] == '#') continue;
+        if (line.rfind("allow ", 0) == 0) rules.allow.emplace_back(line.substr(6), std::regex::optimize);
+        else rules.match.emplace_back(line, std::regex::optimize);
+    }
 
     std::vector<std::string> ids, texts;
     std::vector<std::string> lines = read_lines(docs_path);
@@ -165,6 +175,6 @@ int main(int argc, char** argv) {
                          ch.text.c_str());
         }
     std::fclose(f);
-    std::fprintf(stderr, "%zu rules, %d documents, chunks written to %s\n", rules.size(), n, out_path.c_str());
+    std::fprintf(stderr, "%zu rules, %d documents, chunks written to %s\n", rules.match.size(), n, out_path.c_str());
     return 0;
 }

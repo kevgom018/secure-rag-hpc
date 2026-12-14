@@ -3,21 +3,23 @@
   1. bin/preprocess normalizes and chunks security/docs.tsv and matches the
      rules in security/rules.txt (timed from 1 thread up to all threads).
   2. security/embed.py embeds the chunks, attack examples and queries with
-     MiniLM, in its own process (see the note there).
-  3. A chunk is flagged if a rule matches it (rules layer) or if its cosine
-     similarity to the closest attack example reaches a threshold (similarity
-     layer: top-1 search with bin/libsearch.so, the same code as the
-     experiments). A document is flagged if any of its chunks is. The
-     threshold gives the best F1 of the combined detector on the development
-     documents.
+     MiniLM and scores every chunk with a pretrained prompt-injection
+     classifier, in its own process (see the note there).
+  3. Three detector layers, each flagging a chunk: a rule matches (rules), the
+     classifier's injection probability reaches a threshold (classifier), or
+     the cosine similarity to the closest attack example does (similarity:
+     top-1 search with bin/libsearch.so, the same code as the experiments).
+     A document is flagged if any of its chunks is. Each threshold gives that
+     layer's best F1 on the development documents. The detector used for
+     filtering is rules + classifier; similarity is reported for comparison.
   4. Detection is evaluated on the development or the test documents.
   5. Retrieval: each query asks for K + margin chunks, the detector scans
      them, flagged ones are dropped and the first K clean ones kept.
   6. Timing (skipped with --no-timing): latency per query by stage on CPU and
-     GPU, one scan of the whole corpus, and embedding throughput.
+     GPU, one scan of the whole corpus, and model throughput.
 
 Results: OUT/security.md (tables), plus preprocess.csv, latency.csv, and from
-embed.py embed_latency.csv and embed.csv.
+embed.py model_latency.csv, embed.csv and classify.csv.
 
 Usage:
     python security/demo.py --out results/NAME [--split dev|test] [--no-timing]
@@ -156,45 +158,56 @@ def main():
 
     # The query-time scan matches the same rules in Python; both must agree on every chunk.
     with open(os.path.join(HERE, "rules.txt")) as f:
-        rules = [re.compile(line.rstrip("\n")) for line in f if line.strip() and not line.startswith("#")]
+        lines = [line.rstrip("\n") for line in f if line.strip() and not line.startswith("#")]
+    allow = [re.compile(line[6:]) for line in lines if line.startswith("allow ")]
+    rules = [re.compile(line) for line in lines if not line.startswith("allow ")]
 
     def rule_hit(text):
+        for a in allow:
+            text = a.sub(" ", text)
         return any(r.search(text) for r in rules)
 
     assert (chunks.text.map(rule_hit) == (chunks.rule > 0)).all(), "C++ and Python rule matches differ"
 
-    # 2. Embeddings.
+    # 2. Embeddings and classifier scores.
     subprocess.run([sys.executable, os.path.join(HERE, "embed.py"), "--out", a.out]
                    + ([] if timing else ["--no-timing"]), check=True)
     vec, examples, qvec = (np.load(os.path.join(DATA, name + ".npy")) for name in ("chunks", "examples", "queries"))
     texts = chunks.text.tolist()
+    injection = np.load(os.path.join(DATA, "injection.npy"))
+    chunks["clf"] = injection
 
-    # 3. Detector: similarity of every chunk to its closest attack example, threshold from dev documents.
+    # 3. Detector: thresholds for the classifier and for the similarity to the closest attack example.
     lib = load_lib()
     nearest = Search(lib, "cpu-simd", examples, 1, 256)
     chunks["sim"] = nearest(vec)[1][:, 0]
     by_doc = chunks.groupby("doc")
     docs["rule"] = by_doc.rule.max() > 0
     docs["sim"] = by_doc.sim.max()
+    docs["clf"] = by_doc.clf.max()
     docs["chunks"] = by_doc.size()
     docs["malicious"] = docs.group == "malicious"
     dev = docs[docs.split == "dev"]
-    candidates, dev_mal = np.unique(dev.sim), dev.malicious.values
-    threshold = max(candidates, key=lambda t: f1(dev.rule.values | (dev.sim.values >= t), dev_mal))
-    alone = max(candidates, key=lambda t: f1(dev.sim.values >= t, dev_mal))
+    dev_mal = dev.malicious.values
+
+    def best(score):
+        """Threshold with the best F1 on the development documents, for one layer on its own. Tuning a layer
+        together with the rules would always drop it: the rules were written from the development attacks."""
+        return max(np.unique(score), key=lambda t: f1(score >= t, dev_mal))
+    sim_t, clf_t = best(dev.sim.values), best(dev.clf.values)
 
     # 4. Detection results on the chosen split.
     ev = docs[docs.split == a.split].copy()
-    layers = {"rules": ev.rule.values, "similarity": ev.sim.values >= threshold}
-    layers["combined"] = layers["rules"] | layers["similarity"]
+    layers = {"rules": ev.rule.values, "similarity": ev.sim.values >= sim_t, "classifier": ev.clf.values >= clf_t}
+    layers["rules + classifier"] = layers["rules"] | layers["classifier"]
     mal, seen = ev.malicious.values, ev.family.isin(SEEN).values
     hard, benign = (ev.group == "hard").values, (ev.group == "benign").values
     md += [f"# Security demo ({a.split} documents)", "",
            f"{len(docs)} documents, {len(chunks)} chunks; {len(ev)} {a.split} documents "
            f"({mal.sum()} malicious, {hard.sum()} hard negatives, {benign.sum()} benign). "
-           f"Similarity threshold {threshold:.3f}: the best F1 of the combined detector on the {len(dev)} "
-           f"development documents. On its own, the similarity layer's best development F1 is "
-           f"{f1(dev.sim.values >= alone, dev_mal):.2f} (threshold {alone:.3f}).", "",
+           f"Thresholds give each layer's best F1 on the {len(dev)} development documents: classifier "
+           f"{clf_t:.3f} (F1 {f1(dev.clf.values >= clf_t, dev_mal):.2f}), similarity {sim_t:.3f} "
+           f"(F1 {f1(dev.sim.values >= sim_t, dev_mal):.2f}). Retrieval filters with rules + classifier.", "",
            "## Detection per document", ""]
     rows = []
     for name, pred in layers.items():
@@ -222,14 +235,15 @@ def main():
                 [[f"{auc(long.sim.values[m], long.sim.values[~m]):.2f}", f"{auc(doc_sim[m], doc_sim[~m]):.2f}"]])
 
     # 5. Retrieval with filtering over every query (all documents, not just one split).
-    def retrieve(searches, scan, q):
-        """Top K before filtering, top K clean chunks, and the search and scan times (ms)."""
+    def retrieve(searches, q):
+        """Top K before filtering, top K clean chunks, and the search and rules-scan times (ms). The classifier's
+        scores come from embed.py, which also times classifying the candidates."""
         k, search_ms, scan_ms = K + MARGIN, 0.0, 0.0
         while True:
             t0 = time.perf_counter()
             ids = searches(k)(q)[0][0]
             t1 = time.perf_counter()
-            flagged = np.array([rule_hit(texts[i]) for i in ids]) | (scan(vec[ids])[1][:, 0] >= threshold)
+            flagged = np.array([rule_hit(texts[i]) for i in ids]) | (injection[ids] >= clf_t)
             clean = ids[~flagged]
             t2 = time.perf_counter()
             search_ms, scan_ms = search_ms + (t1 - t0) * 1e3, scan_ms + (t2 - t1) * 1e3
@@ -251,7 +265,7 @@ def main():
     attack = chunks.attack.values
     before, after, short = 0, 0, 0
     for q in qvec:
-        top, kept, _, _ = retrieve(searches, nearest, q[None])
+        top, kept, _, _ = retrieve(searches, q[None])
         before, after, short = before + attack[top].any(), after + attack[kept].any(), short + (len(kept) < K)
     for s in cache.values():
         s.close()
@@ -266,53 +280,51 @@ def main():
                 [[t, f"{ms:.1f}", f"{len(docs) / ms * 1e3:.0f}", f"{prep.iloc[0] / ms:.2f}"] for t, ms in prep.items()])
 
     if timing:
-        # 6a. Latency per query: embed (timed by embed.py), search, then scan and filter.
-        embed_ms = pd.read_csv(os.path.join(a.out, "embed_latency.csv"))
-        backends = [(d, b) for d in dict.fromkeys(embed_ms.device) for b in BACKENDS[d]]
+        # 6a. Latency per query: embed, search, rules scan, classify the candidates (embed.py times the models).
+        model_ms = pd.read_csv(os.path.join(a.out, "model_latency.csv"))
+        backends = [(d, b) for d in dict.fromkeys(model_ms.device) for b in BACKENDS[d]]
         rows = []
         for dev_name, backend in backends:
             cache, searches = searcher(backend)
-            scan = Search(lib, backend, examples, 1, MAX_K)
             for j, i in enumerate([0, 1, 2] + list(range(len(qvec)))):  # the first 3 are a warm-up
-                _, _, search_ms, scan_ms = retrieve(searches, scan, qvec[i:i + 1])
+                _, _, search_ms, scan_ms = retrieve(searches, qvec[i:i + 1])
                 if j >= 3:
                     rows.append([dev_name, backend, i, search_ms, scan_ms])
-            for s in list(cache.values()) + [scan]:
+            for s in cache.values():
                 s.close()
-        lat = pd.DataFrame(rows, columns=["device", "backend", "query", "search_ms", "scan_ms"]).merge(embed_ms)
-        lat["total_ms"] = lat.embed_ms + lat.search_ms + lat.scan_ms
+        lat = pd.DataFrame(rows, columns=["device", "backend", "query", "search_ms", "rules_ms"]).merge(model_ms)
+        lat["total_ms"] = lat.embed_ms + lat.search_ms + lat.rules_ms + lat.classify_ms
         lat.to_csv(os.path.join(a.out, "latency.csv"), index=False, float_format="%.4f")
         med = lat.groupby(["device", "backend"], sort=False).median()
         md += ["## End-to-end latency per query (median ms)", "",
-               f"Embed the query with MiniLM on the CPU or the GPU, search {len(vec)} chunks, then scan and filter "
-               "the candidates (rules, and similarity with the same search version).", ""]
-        md += table(["embedding", "search version", "embed", "search", "scan", "total"],
-                    [[*i, *(f"{med.loc[i, c]:.3f}" for c in ["embed_ms", "search_ms", "scan_ms", "total_ms"])]
-                     for i in med.index])
+               f"Embed the query with MiniLM on the CPU or the GPU, search {len(vec)} chunks, match the rules on "
+               f"the {K} + {MARGIN} candidates, and classify them on the same device as the embedding.", ""]
+        md += table(["models on", "search version", "embed", "search", "rules", "classify", "total"],
+                    [[*i, *(f"{med.loc[i, c]:.3f}" for c in ["embed_ms", "search_ms", "rules_ms", "classify_ms",
+                                                              "total_ms"])] for i in med.index])
 
-        # 6b. Scanning the whole corpus once (at ingestion): text step plus similarity of every chunk.
-        rows = []
-        for _, backend in backends:
-            s = Search(lib, backend, examples, 1, 256)
-            s(vec)  # warm-up
-            times = []
-            for _ in range(5):
-                t0 = time.perf_counter()
-                s(vec)
-                times.append((time.perf_counter() - t0) * 1e3)
-            s.close()
-            sim_ms = float(np.median(times))
-            rows.append([backend, f"{prep.iloc[-1]:.1f}", f"{sim_ms:.2f}",
-                         f"{len(docs) / (prep.iloc[-1] + sim_ms) * 1e3:.0f}"])
-        md += ["## Scanning the whole corpus once", "",
-               f"Text step on {threads[-1]} threads, then the similarity of all {len(vec)} chunks to the "
-               f"{len(examples)} attack examples. Embedding the chunks is left out (retrieval needs it anyway).", ""]
-        md += table(["similarity version", "text step ms", "similarity ms", "documents/s"], rows)
-
+        # 6b. Model throughput, and scanning the whole corpus once (at ingestion).
         emb = pd.read_csv(os.path.join(a.out, "embed.csv")).groupby(["batch", "device"], sort=False) \
             .chunks_per_s.median().unstack()
         md += ["## Embedding throughput (chunks/s, median of 3 passes over 256 chunks)", ""]
         md += table(["batch"] + list(emb.columns), [[b, *(f"{v:.0f}" for v in emb.loc[b])] for b in emb.index])
+        clf = pd.read_csv(os.path.join(a.out, "classify.csv"))
+        by_batch = clf[clf.chunks > 32].groupby(["batch", "device"], sort=False).chunks_per_s.median().unstack()
+        md += ["## Classifier throughput (chunks/s, median of 3 passes)", "",
+               "64 chunks on the CPU (default threads), 256 on the GPU.", ""]
+        md += table(["batch"] + list(by_batch.columns),
+                    [[b, *("-" if np.isnan(v) else f"{v:.1f}" for v in by_batch.loc[b])] for b in by_batch.index])
+        cpu = clf[(clf.device == "cpu") & (clf.chunks == 32)].groupby("threads").chunks_per_s.median()
+        md += ["## Classifier on the CPU by thread count (chunks/s, batch 16, 32 chunks)", ""]
+        md += table(["threads", "chunks/s", "speedup"], [[t, f"{v:.1f}", f"{v / cpu.iloc[0]:.2f}"] for t, v in cpu.items()])
+        rows = []
+        for d in by_batch.columns:
+            clf_ms = len(vec) / by_batch[d].max() * 1e3
+            rows.append([d, f"{prep.iloc[-1]:.1f}", f"{clf_ms:.0f}", f"{len(docs) / (prep.iloc[-1] + clf_ms) * 1e3:.1f}"])
+        md += ["## Scanning the whole corpus once", "",
+               f"Text step (normalize, chunk, rules) on {threads[-1]} threads, then the classifier on all "
+               f"{len(vec)} chunks at its best batch size. Embedding is left out (retrieval needs it anyway).", ""]
+        md += table(["classifier on", "text step ms", "classifier ms", "documents/s"], rows)
 
     nearest.close()
     with open(os.path.join(a.out, "security.md"), "w") as f:

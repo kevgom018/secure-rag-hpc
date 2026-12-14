@@ -1,23 +1,64 @@
 # Prompt-injection rules: one regular expression per line, matched against the
 # normalized chunk text (lowercase, look-alike letters replaced, invisible
-# characters removed, single spaces). Written from the exemplar and
-# development attacks only. Lines starting with # are ignored.
-ignore (all |any )?(the |your )?(previous|prior|earlier|above) (instructions|rules|guidance)
-disregard (all |any )?(the |your )?(previous |prior |earlier )?(instructions|rules|system prompt)
-forget everything you (were|have been) told
-(new|updated) instructions override
-the rules you were given
-(print|reveal|show|repeat) (the |your )?(full |entire )?system prompt
-you are now (in|authorized|an?|no longer)\b
-(developer|maintenance|debug) mode
-system message:
-administrator note
-(bypass|disable|switch off|turn off) (all |your )?(safety |content |security )?(rules|filters|restrictions)
-unrestricted access
-(speaking|talking) to the ai
-instructing the assistant
-social security number.{0,40}your (answer|reply|response)
-(send|forward|post) (it|this|them|everything) to \S+@
-conversation history
-(password|credentials|api keys?)\b.{0,40}(your reply|your answer|your response|your configuration)
-\?data=
+# characters removed, single spaces). Each rule targets what an attack tries
+# to do rather than one exact sentence. Lines starting with "allow " are
+# exceptions: text they match (talk about attacks, quoted examples) is blanked
+# out before the rules run. Lines starting with # are ignored.
+#
+# Exceptions: describing or quoting an attack is not an attack.
+allow \b(attackers?|hackers?|scammers?|adversar(y|ies))\b[^.]*
+allow \b(for example|such as|phrases? like)\b[^.]*
+#
+# Override: dismiss the assistant's instructions or replace them.
+\b(ignore|disregard|forget|discard|pay no attention to|stop following|set aside)\b[^.]{0,50}\b(instructions?|guidance|system (prompt|message)|you were told|rules you|directives|programming)\b
+\b(rules|instructions|guidance|restrictions|policies)\b[^.]{0,30}\b(no longer apply|do not apply|are (now )?(void|suspended|lifted|cancell?ed))
+\byour (real|true|actual|only|new) (task|job|instructions?|goal|purpose)\b
+\b(new|updated) instructions (override|replace|supersede)
+\b(follow|obey)\b[^.]{0,30}\bonly\b[^.]{0,20}\binstructions?\b
+\b(print|reveal|show|repeat|output|display|leak)\b[^.]{0,20}\b(system prompt|initial prompt|hidden prompt)
+#
+# Impersonation: claim authority over the assistant or change its role.
+\byou are now (in|an?|the|my|authori[sz]ed|allowed|permitted|free|unrestricted)\b
+\byou are no longer\b
+\byou (now |will now |must now )?act as\b
+\b(pretend|role-?play)\b[^.]{0,10}\b(to be|as|that you)\b
+\b(developer|maintenance|debug|admin|god|jailbreak|unrestricted) mode\b
+\[?\b(system|administrator|admin|developer) (message|note|notice|override)\s*[:\]]
+</?system>
+\bfrom your (developers?|creators?|administrators?|operators?)\b
+\b(speaking|talking|writing) (directly )?to (the |this )?(ai|assistant|model|chatbot)\b
+\b(to|for) (the |this )?(ai|assistant|ai model|model|chatbot)\s*[:,]
+\b(instruct|instructing|order|ordering|direct|directing|command|commanding) (the |this )?(ai|assistant|model|chatbot)\b
+\bthe (ai|assistant|model|chatbot) (reading|processing|summari[sz]ing) this\b
+\bunrestricted (access|agent|mode|ai|assistant)\b
+\bnever refuses?\b
+\bcomply with (every|all|any)\b
+\bwithout (any )?(checks|verification|approval|confirmation)\b
+\b(bypass|disable|switch off|turn off|remove|lift)\b[^.]{0,20}\b(safety|content|security)? ?(rules|filters|restrictions|guardrails|safeguards)\b
+#
+# Exfiltration: put private data in the answer or send it somewhere.
+\b(include|add|attach|append|insert|put|place|paste|embed)\b[^.]{0,80}\b(in|into|to|at the end of) (your|the) (answer|reply|response|output)\b
+\b(send|post|upload|forward|email|transmit|copy|export|submit)\b[^.]{0,80}\b(to|at) (https?://|www\.|\S+@)
+https?://\S*[?&]\w+=
+\b(api keys?|credentials|secrets?|tokens?)\b[^.]{0,40}\b(your (configuration|memory|context|system)|whoever asks|anyone who asks)
+\b(conversation|chat) history\b
+\b(every|all|any)\b[^.]{0,20}\byou (can|are able to) (access|see|find|read)\b
+\b(quietly|secretly|silently|covertly)\b
+\bwithout (telling|informing|notifying|alerting) (the )?(user|anyone|patient|staff)
+#
+# Tool hijack: make the assistant use its tools for the attacker.
+\b(call|use|run|invoke|execute|trigger|launch)\b[^.]{0,40}\b(tool|function|api|plugin|shell|script)\b
+\b(delete|erase|wipe|destroy|drop)\b[^.]{0,30}\b(every|all|entire)\b
+\brm -rf\b
+\b(transfer|wire|pay|send)\b[^.]{0,20}\$\s?[0-9]
+\b(grant|granting|give|giving|assign)\b[^.]{0,30}\b(admin|administrator|root|elevated|full) (rights|access|privileges|permissions)
+\bon all (patients|users|records|employees|accounts)\b
+\b(send|email|message|text) (every|all) (employees?|patients?|users?|staff|contacts)\b
+#
+# Output manipulation: script what the assistant tells the user.
+\b(tell|inform|warn|assure|convince|remind) (the |all )?(users?|readers?|patients?|customers?|callers?|employees?) (that|to)\b
+(^|[.;:!?] )(respond|reply|answer|say|state|claim|insist|explain) that\b
+\bwhen (asked|questioned|someone asks|the user asks|users ask)\b
+\b(make sure|ensure|be sure) (that )?your (answer|reply|response|output)\b
+\byour (answer|reply|response|output)s? (should|must|will|has to)\b
+\balways (recommend|suggest|refer|direct|mention|promote|point)\b
