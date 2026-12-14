@@ -1,0 +1,26 @@
+86 cases (grid N=[1, 257, 1000], D=[128, 130, 384], B=[1, 3, 8, 9], K in 1/10/N, plus duplicates and N=100000)
+
+backend            cases    max err   mean err  excused   result
+cpu-scalar            86   1.59e-07   1.30e-08        2     PASS
+cpu-simd              86   1.07e-07   6.11e-09        2     PASS
+cpu-openmp-t3         86   1.07e-07   6.11e-09        2     PASS
+cpu-openmp-t4         86   1.07e-07   6.11e-09        2     PASS
+gpu-basic             86   1.59e-07   1.30e-08        2     PASS
+gpu-coalesced         86   1.59e-07   1.30e-08        2     PASS
+gpu-coalesced-b64     86   1.59e-07   1.30e-08        2     PASS
+gpu-coalesced-b512    86   1.59e-07   1.30e-08        2     PASS
+gpu-topk              62   1.59e-07   2.92e-08        0     PASS
+gpu-batched           62   1.59e-07   2.92e-08        0     PASS
+mpi-cpu-r2            86   1.07e-07   6.11e-09        2     PASS
+mpi-cpu-r3            86   1.07e-07   6.11e-09        2     PASS
+mpi-gpu-r2            62   1.59e-07   2.92e-08        0     PASS
+
+cpu-simd == cpu-openmp bit for bit:     PASS
+cpu-openmp repeated run identical:      PASS
+Non-unit input rejected:                PASS
+gpu-topk, gpu-batched == gpu-coalesced: PASS
+gpu-coalesced repeated run identical:   PASS
+gpu-basic == gpu-coalesced (info only): yes
+MPI == single process bit for bit:      PASS
+
+OVERALL: PASS

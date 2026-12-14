@@ -126,3 +126,39 @@ Speedup compares with 1 rank x 1 thread at the same N; weak efficiency compares 
 
 Runs under 1 ms are left out: at that scale scheduling jitter alone exceeds 5%.
 
+
+Second session: 73 configurations repeated; median change 4.2%, 27 changed by more than 5%.
+
+
+### Repeated configurations that changed by more than 5%
+
+| program | configuration | change % |
+| --- | --- | --- |
+| cpu | backend=cpu-openmp, n=1000, b=8, threads=4 | +12.3 |
+| cpu | backend=cpu-openmp, n=10000, b=8, threads=4 | +7.8 |
+| cpu | backend=cpu-openmp, n=100000, b=8, threads=4 | +6.0 |
+| cpu | backend=cpu-openmp, n=1000000, b=8, threads=4 | +11.2 |
+| cpu | backend=cpu-openmp, n=2000000, b=8, threads=4 | +9.6 |
+| cpu | backend=cpu-scalar, n=1000, b=1, threads=1 | +6.1 |
+| cpu | backend=cpu-scalar, n=1000, b=8, threads=1 | +6.9 |
+| cpu | backend=cpu-scalar, n=10000, b=1, threads=1 | +8.8 |
+| cpu | backend=cpu-scalar, n=100000, b=1, threads=1 | +5.3 |
+| cpu | backend=cpu-scalar, n=2000000, b=1, threads=1 | +5.4 |
+| cpu | backend=cpu-simd, n=1000, b=1, threads=1 | +11.9 |
+| cpu | backend=cpu-simd, n=1000, b=8, threads=1 | +8.5 |
+| cpu | backend=cpu-simd, n=10000, b=1, threads=1 | +9.5 |
+| cpu | backend=cpu-simd, n=10000, b=8, threads=1 | +7.3 |
+| cpu | backend=cpu-simd, n=1000000, b=8, threads=1 | +5.2 |
+| gpu | backend=gpu-batched, n=1000, b=1, block=256 | +7.2 |
+| gpu | backend=gpu-batched, n=1000, b=64, block=256 | +29.1 |
+| gpu | backend=gpu-batched, n=10000, b=1, block=256 | -14.3 |
+| gpu | backend=gpu-batched, n=10000, b=64, block=256 | -9.2 |
+| gpu | backend=gpu-coalesced, n=1000, b=64, block=256 | +8.9 |
+| gpu | backend=gpu-coalesced, n=10000, b=1, block=256 | +9.0 |
+| gpu | backend=gpu-topk, n=1000, b=64, block=256 | +16.4 |
+| mpi | backend=cpu-openmp, ranks=1, threads=1, n=1000000, b=8 | +8.2 |
+| mpi | backend=cpu-openmp, ranks=1, threads=4, n=1000000, b=8 | +8.1 |
+| mpi | backend=cpu-openmp, ranks=2, threads=2, n=1000000, b=8 | +7.1 |
+| mpi | backend=cpu-openmp, ranks=4, threads=1, n=1000000, b=8 | +6.5 |
+| mpi | backend=gpu-batched, ranks=1, threads=1, n=1000000, b=8 | -9.1 |
+
