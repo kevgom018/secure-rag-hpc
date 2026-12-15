@@ -1,0 +1,92 @@
+= Report outline
+:toc:
+:nofooter:
+
+Structure, page budgets and caption style follow `docs/course_material/Guidelines.docx`:
+Abstract (150 words max, no abbreviations or citations), I. Introduction (1-2 pages),
+II. Methods (2-3 pages), III. Results (2-3 pages), IV. Conclusions (about ½ page),
+References in the template's format. Captions read "Table N:" and "Figure N:".
+Math in stem blocks; the design diagram is Mermaid exported to SVG.
+
+== Title and authors
+
+*Secure RAG Pipeline: Parallel Retrieval and Attack Detection* +
+Kevin Gomez, Computer Science and Engineering Department, University of Puerto Rico, Mayagüez
+
+== Abstract (≤ 150 words)
+
+No abbreviations, so "graphics processor" rather than GPU, "retrieval-augmented generation" spelled out.
+
+* Problem: an assistant that answers from a document collection must search it quickly and keep hidden instructions in those documents away from the language model.
+* What was built: exact similarity search, sequential, multithreaded, hand-written graphics-processor kernels and distributed across processes; plus a text-cleaning and attack-detection stage.
+* Headline numbers: at one million documents, about 59x faster than the sequential version for one query and 300x when 64 queries are grouped; distributing over two graphics processors doubles throughput.
+* Detection: hand-written rules plus a pretrained classifier catch 56% of reworded attacks (rules alone 18%); the graphics processor makes the classifier about 21x faster.
+
+== I. Introduction (1-2 pages)
+
+. *The problem.* Retrieval-augmented generation (RAG): the assistant finds the passages most similar to a question and passes them to a language model. Two costs: search over many documents for every question, and checking retrieved text for prompt injection (OWASP LLM01), since anyone who can write a document can write instructions into it.
+. *Why it matters, with real applications* (each maps to a box of Figure 1):
+** a hospital staff assistant answering from policy manuals and records (our synthetic corpus is modeled on this);
+** a customer-support bot that reads incoming tickets and emails, which outsiders write;
+** an enterprise search assistant over shared drives and web pages, where a planted page can carry hidden instructions.
+. *Background.* Embeddings and cosine similarity (stem: stem:[\cos(q,d) = q \cdot d] for unit vectors), exact vs approximate search, why the workload is memory-bound (each query reads the whole corpus), GPU memory coalescing in one paragraph.
+. *Research question and hypotheses* H1-H4 (table from the plan, short form).
+. *Contributions:* four search implementations measured on the same hardware; a batched kernel that reuses each corpus read for 8 queries; MPI sharding; a parallel preprocessing and two-layer detection stage with an honest held-out evaluation.
+. *Figure 1: system design* (Mermaid → SVG). Two paths:
+** _Ingestion:_ documents → C++/OpenMP preprocessing (normalize, chunk, rules) → MiniLM embedding and injection classifier (PyTorch, GPU) → corpus of vectors.
+** _Query:_ question → embed → search (CPU versions, CUDA kernels, or MPI shards) → K + margin candidates → rules + classifier → clean top K → language model (outside this project, drawn dashed).
+** Side notes on the boxes name the real applications above (where attacker text enters, which step is the hot path).
+
+== II. Methods (2-3 pages)
+
+. *Search versions* (one table, one line each): cpu-scalar (sequential baseline), cpu-simd, cpu-openmp, gpu-basic, gpu-coalesced, gpu-topk, gpu-batched; each differs from its neighbour by one change.
+. *CPU:* SIMD dot products, query blocking (8 queries per corpus pass), OpenMP over corpus slices with per-thread top-K merged at the end.
+. *CUDA kernels:* naive row-major vs column-major coalesced layout with the query in shared memory; GPU top-K selection (K ≤ 32); batched kernel. Roofline model as a stem block: stem:[P = \min(P_{peak},\, I \cdot B_{mem})] with T4 numbers.
+. *MPI4Py:* corpus split into nearly equal shards, local top-K per rank, gather and merge on rank 0 (only B * K results travel).
+. *Correctness:* every version checked against a double-precision reference (score difference ≤ 1e-4, near-ties counted); MPI equal to one process bit for bit. All passed on both Kaggle sessions and the Mac.
+. *Security pipeline:*
+** synthetic corpus: 510 documents (375 benign, 50 hard negatives, 85 malicious in 6 families, a third disguised with look-alike letters, invisible characters or capitals);
+** C++/OpenMP preprocessing: normalization, 128-word chunks with 32-word overlap, rule matching, dynamic schedule;
+** detector: rules (written around attack intent, with exceptions for quoted attacks) + pretrained DeBERTa injection classifier; similarity to known attack examples reported for comparison;
+** development/test split: thresholds from development documents; test attacks written after the rules were final and evaluated once;
+** query-time filtering: retrieve K + margin = 10, drop flagged, keep the first 5 clean.
+. *Timing method:* warm-up runs, median and interquartile range, GPU setup reported separately as a break-even query count, two Kaggle sessions to check repeatability.
+. *Code and data:* repository link, `make`, the Kaggle notebook, generated data (synthetic vectors from a fixed seed; documents committed).
+
+== III. Results (2-3 pages)
+
+. *Table 1: experimental setup.* Kaggle: Intel Xeon 2.0 GHz (2 cores, 4 threads), 2 * Tesla T4 (15 GB, 320 GB/s), CUDA 13.0, g++ 13.3. Apple M4 (10 cores), clang, macOS.
+. *Problem size (E2), Figure 2: runtime vs N* (`runtime_vs_n.png`).
+** B = 1: CPU wins at N = 1,000 (0.033 vs 0.067 ms); the GPU wins from N = 10,000 (2.8x) and reaches 7.2-7.6x over cpu-openmp at 10⁶-2*10⁶.
+** GPU setup (initialization + corpus upload) is about 2 s: it takes about 40 queries at B = 1 to pay back.
+** → H1 supported.
+. *Table 2: headline at N = 10⁶* (from `figures/tables.md`): per-query time and speedup vs cpu-scalar and cpu-openmp. cpu-simd 3.7x, cpu-openmp 8.3x, GPU 59x at B = 1; gpu-batched 300x (12.9x over cpu-openmp) at B = 64.
+. *Kernel variants (E4), Table 3 with roofline:* gpu-basic → gpu-coalesced cuts the score kernel 1,364 → 445 ms (3.1x), roofline attainment 23% → 69%; gpu-batched reaches 841 GFLOP/s at 66%. → H2 supported. Block size (E5) changes less than 3%: one sentence.
+. *Batch size and time breakdown (E3), Figure 3* (`breakdown_vs_b.png`): copying all scores back and selecting on the host is 16% of gpu-coalesced time, not the dominant cost; gpu-topk removes it but gains only about 9%. The large win is batching: gpu-batched is 5.2x faster per query than gpu-coalesced at B = 64. → H3 partly refuted, with the reason.
+. *CPU scaling (E6, E7), Figure 4* (`cpu_scaling.png`): Kaggle 1.95x on 2 threads, 2.84x on 4 (only 2 physical cores); M4 3.85x on 4 threads, 5.32x on 10 (4 performance + 6 efficiency cores, shared memory bandwidth). Weak scaling tracks strong scaling.
+. *MPI (E8), Figure 5* (`mpi.png`): gather + merge is at most 1% of search time in every configuration; 2 GPU ranks give 2.08x at B = 64, weak efficiency 0.999; CPU ranks match threads on the same cores (M4: 4 ranks 3.85x, same as 4 threads). → H4 supported; the limit is cores and memory bandwidth, not communication.
+. *Repeatability:* second Kaggle session, 73 configurations: GPU medians unchanged; all CPU versions about 5% slower (same hardware and software, shared cloud host). Conclusions unchanged.
+. *Security results:*
+** *Table 4: detection on the 305 test documents:* rules 9/50 caught, 11 false alarms; classifier 25/50, 33; rules + classifier 28/50 (56%), 39 false alarms (27 of 30 hard negatives, 12 of 225 benign); similarity flags 83% of benign documents (topic, not intent). Same numbers on Mac and Kaggle.
+** Filtering removes attack text from 5 of the 9 queries that retrieved it (9 → 4 of 36).
+** *Table 5: cost of each stage:* preprocessing 1.95-2.07x on Kaggle, 3.84x on M4; query latency 2,738 ms CPU vs 131 ms GPU, almost all of it the classifier (2,713 vs 115 ms), with search under 0.25 ms; whole-corpus scan 481 s vs 22 s; classifier batching on the GPU 43 → 79 chunks/s; classifier CPU threads 2.0x on Kaggle, 1.33x on M4.
+** Long documents: one vector per document is no better than chance (AUC 0.50), one sentence.
+
+== IV. Conclusions (½ page)
+
+* Summary: the GPU pays off from about 10⁴ documents and once setup is repaid; batching queries matters more than where top-K selection happens; sharding scales because so little data travels.
+* Security: keyword rules break on reworded attacks; a trained classifier helps but costs far more compute, and the GPU is what makes it usable per query. Detection remains far from solved (56% recall, many false alarms on security-themed text).
+* Limitations: same author wrote attacks and rules, English only, small corpus, hand-written kernels rather than cuBLAS, exact search only.
+* Future work: approximate indexes, half-precision kernels, sentence-level classification, running the classifier on only the chunks the rules flag as uncertain.
+
+== References (template format: Authors. Title. Venue, pages, year.)
+
+* NVIDIA. CUDA C++ Programming Guide; CUDA C++ Best Practices Guide; Tesla T4 datasheet.
+* OpenMP Architecture Review Board. OpenMP API Specification.
+* L. Dalcin et al. mpi4py documentation / paper.
+* P. Lewis et al. Retrieval-augmented generation for knowledge-intensive NLP tasks. NeurIPS, 2020.
+* N. Reimers and I. Gurevych. Sentence-BERT. EMNLP, 2019; W. Wang et al. MiniLM. NeurIPS, 2020.
+* P. He, J. Gao, and W. Chen. DeBERTaV3. ICLR, 2023; ProtectAI model card for deberta-v3-base-prompt-injection-v2.
+* K. Greshake et al. Not what you've signed up for: indirect prompt injection. AISec, 2023.
+* OWASP. Top 10 for LLM Applications 2025, LLM01: Prompt Injection.
+* S. Williams, A. Waterman, and D. Patterson. Roofline. Communications of the ACM, 2009.
