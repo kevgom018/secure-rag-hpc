@@ -11,7 +11,8 @@ Exact top-K cosine similarity search implemented sequentially, with OpenMP, with
 ```bash
 brew install libomp open-mpi
 python3.11 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+source .venv/bin/activate   # repeat in each new terminal
+pip install -r requirements.txt
 make cpu lib
 ```
 

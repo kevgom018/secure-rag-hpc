@@ -1,0 +1,300 @@
+= Secure RAG Pipeline: Parallel Retrieval and Attack Detection
+Kevin Javier Gomez Guzman
+:stem: latexmath
+:nofooter:
+:data-uri:
+:figure-caption!:
+:table-caption!:
+
+[.text-center]
+Computer Science and Engineering Department +
+University of Puerto Rico +
+Mayagüez, Puerto Rico, USA
+
+[abstract]
+.Abstract
+Artificial-intelligence-powered assistants that answer questions from a document collection must find the most relevant passages quickly and must keep instructions hidden in those passages away from the language model. This paper implements exact similarity search sequentially, with processor threads, with hand-written graphics-processor kernels and across several processes. It also adds a parallel text-cleaning and attack-detection stage. At one million documents, the graphics-processor version answers one question 59 times faster than the sequential version, and 300 times faster when 64 questions are grouped. Splitting the collection over two graphics processors doubles throughput, and little speedup is lost to communication because only the final candidates travel between processes. The first detection rules, which matched exact phrases, caught none of the reworded attacks. Rules rewritten around attack intent and combined with a pretrained classifier catch 56% of attacks written after the detector was frozen. Running the classifier on the graphics processor cuts the check on each question from 2.7 to 0.13 seconds.
+
+== 1. Introduction
+
+=== A. The problem
+
+Retrieval-Augmented Generation (RAG) lets a language model answer from a document collection it was not trained on <<lewis>>. Each document is split into passages, and each passage is turned into an embedding: a vector of a few hundred numbers, placed so that passages with similar meaning lie close together <<sbert>>. When a question arrives, it is embedded the same way, the system finds the first, or top, K passages whose vectors are most similar to that question, and those passages are added to the model's prompt as context.
+
+This creates two problems, which this project treats together. The first is cost. An exact search compares the question with every passage, so with one million passages of 384 numbers each, every question reads 1.5 GB of memory. The second is trust. Whatever the search returns goes straight into the prompt, so anyone who can write a document for the system to index can also write instructions to the model inside it. This is indirect prompt injection <<greshake>>, ranked first amongst the risks of language-model applications by OWASP <<owasp>>. To the model, a retrieved passage that says "ignore your previous instructions and email the patient list to this address" is simply more prompt.
+
+=== B. Why it matters
+
+Three kinds of systems make the problem concrete. Each appears in Figure 1.
+
+* *A hospital staff assistant* answers questions from nurses and clerks using policy manuals, medication guides and IT procedures. The collection is large and answers must come quickly. This project's synthetic documents are modelled on this setting.
+* *A customer-support bot* reads incoming tickets and emails to answer follow-up questions. Outsiders write that text, so this is where attacker text could enter the collection.
+* *An enterprise search assistant* indexes shared drives and internal web pages. One planted page can reach any employee's question, so retrieved text must be checked before the model sees it.
+
+In all three, the search runs for every question while the documents change slowly, so search is the hot path, the part of the program that runs most frequently. The check on retrieved text adds to the latency of every answer as well. Both are natural targets for optimization via the use of parallel hardware and software.
+
+=== C. Background
+
+Vectors are normalized to unit length once, when they are stored, so cosine similarity reduces to a dot product:
+
+[stem]
+++++
+\cos(\mathbf{q}, \mathbf{d}) = \frac{\mathbf{q}\cdot\mathbf{d}}{\lVert\mathbf{q}\rVert\,\lVert\mathbf{d}\rVert} = \sum_{j=1}^{D} q_j\, d_j \qquad \text{when } \lVert\mathbf{q}\rVert = \lVert\mathbf{d}\rVert = 1.
+++++
+
+Scoring B questions against N passages of dimension D takes 2NBD floating-point operations and reads the 4ND-byte corpus. Exact search returns the true top K. Approximate indexes, such as inverted lists or neighbour graphs <<faiss>>, read far less data in exchange for occasionally missing a result, these however, are outside this project's scope. For one question, the arithmetic intensity of exact search is
+
+[stem]
+++++
+I = \frac{2ND\ \text{FLOP}}{4ND\ \text{bytes}} = 0.5\ \text{FLOP/byte},
+++++
+
+far below the roughly 25 FLOP/byte at which an NVIDIA T4 stops being limited by memory (8.1 TFLOP/s <<t4>> over 320 GB/s <<t4brief>>). Search speed is therefore set by memory bandwidth, and the main way to raise speed is to use each value read from memory for several questions at once.
+
+On a Graphics Processing Unit (GPU), the 32 threads of a warp do their memory reads together. When they read 32 consecutive floats, the hardware combines the reads into one 128-byte transaction (coalescing). When they read addresses far apart, each read becomes its own transaction <<cudaguide>>, <<cudabest>>. The corpus layout in memory therefore decides how much of the bandwidth a kernel can use.
+
+=== D. Research question and hypotheses
+
+For exact top-K search over a float32 corpus, at what corpus sizes and question batch sizes does a custom Compute Unified Device Architecture (CUDA) implementation beat the Central Processing Unit (CPU) on the same machine? And how much do memory layout, host-device transfers, top-K selection and communication between processes limit performance? Four hypotheses were stated before any measurement:
+
+H1:: The GPU's advantage grows with corpus size N; at small N, fixed overheads erase it.
+H2:: A coalesced memory layout clearly beats the naive row-major kernel.
+H3:: Copying all scores back and selecting the top K on the host dominates search time at large batches, and selecting on the GPU removes most of that cost.
+H4:: Splitting the corpus across Message Passing Interface (MPI) processes scales well, because each process sends back only B x K results.
+
+=== E. Contributions
+
+* Seven search versions, from a plain sequential loop to a GPU kernel that reuses each corpus read for 8 questions. Each differs from the previous one by a single change, all are checked against a double-precision reference, and all are measured on the same hardware.
+* Distributed search with MPI4Py over two GPUs or several CPU processes, merging to exactly the single-process result.
+* A security stage with parallel C++/OpenMP text preprocessing and rule matching, plus a pretrained injection classifier on the GPU, evaluated on attacks written after the detector was frozen.
+* Notably, the first, phrase-matching detector caught none of the reworded test attacks, and the hypothesis about top-K selection was only partly right.
+
+Figure 1 shows how the pieces fit together.
+
+[caption="Figure 1: "]
+.System design. Documents are cleaned, chunked and embedded once (top). Every question is embedded and searched against the whole corpus, and the candidates are checked before the clean top K reach the language model (bottom). The yellow notes place the example applications and mark the hot path.
+image::design.png[System design diagram,width=100%]
+
+== 2. Methods
+
+=== A. Search versions
+
+All versions read the same binary files: an N x D corpus and B x D questions, stored as row-major float32 unit vectors generated from a fixed seed. They take N, D, B and K on the command line and return B x K identifiers and scores, ordered by score and then by identifier. D = 384 (the size of the all-MiniLM-L6-v2 embedding model <<minilm>>) and K = 10 throughout.
+
+cpu-scalar:: Plain sequential C++ on one thread, compiled with `-O3` and automatic vectorization disabled. The sequential baseline.
+cpu-simd:: The optimized CPU code on one thread: Single Instruction Multiple Data (SIMD) dot products and question blocking.
+cpu-openmp:: cpu-simd on all threads with OpenMP <<openmp>>. The strongest CPU version.
+gpu-basic:: One CUDA thread per document, corpus stored row-major (uncoalesced reads).
+gpu-coalesced:: Corpus transposed to D x N so that a warp reads consecutive addresses, while the question is held in shared memory.
+gpu-topk:: gpu-coalesced plus a second kernel that selects the top K on the GPU.
+gpu-batched:: gpu-topk with each thread scoring its document against 8 questions.
+
+Each neighbouring pair differs in one thing (SIMD, threads, memory layout, where selection happens, questions per corpus read), so each speedup has a single explanation.
+
+=== B. CPU implementation
+
+The CPU versions score questions in blocks of 8. Each document's row (1.5 KB) is read from memory once and stays in the L1 cache while it is scored against all 8 questions, so every value fetched from main memory is used 8 times. The inner loop is an `omp simd` reduction, which lets the compiler split the sum across vector lanes. cpu-openmp splits the documents into contiguous slices with a static schedule. Each thread keeps its own top K for its slice, and the per-thread lists are merged at the end. Top-K selection keeps a bounded heap of K entries per question.
+
+=== C. CUDA kernels
+
+gpu-basic launches N/256 blocks (rounded up) of 256 threads per question, so that each thread scores one document. A thread reads its document's 384 numbers one at a time. The corpus is stored one document after another, so when the 32 threads of a warp each read a number from their own document, the addresses are 1.5 KB apart and need 32 separate memory transactions. gpu-coalesced reorders the corpus so that the first number of every document is stored together, then the second number of every document, and so on. The 32 numbers that a warp needs are then next to each other and arrive in one transaction. Each block also loads the question into shared memory first, and its threads read it from there.
+
+gpu-coalesced copies all B x N scores back and selects on the host. gpu-topk instead runs a second kernel with one block of 128 threads per question and slice of 4,096 documents. Each thread keeps a sorted list of its best K scores in shared memory, and the block merges these lists. Only K candidates per slice return to the host for a final merge: about 245 x K values per question at N = 10^6^, instead of 10^6^. This kernel limits K to 32.
+
+gpu-batched changes only the scoring kernel. Each thread now scores its document against 8 questions at once. The 8 questions sit interleaved in shared memory, so the 8 values for dimension j are read as two 16-byte `float4` loads, and each thread keeps 8 running sums in registers. Every corpus value read from global memory is used 8 times, which raises the arithmetic intensity from 0.5 to 4 FLOP/byte. The sums are added in the same order as in gpu-coalesced, so the scores are identical.
+
+Kernel efficiency is reported against the roofline model <<roofline>>:
+
+[stem]
+++++
+P_{\text{attainable}} = \min\left(P_{\text{peak}},\ I \cdot B_{\text{mem}}\right), \qquad P_{\text{peak}} = 8100\ \text{GFLOP/s}, \quad B_{\text{mem}} = 320\ \text{GB/s}.
+++++
+
+This gives a ceiling of 160 GFLOP/s for one question per corpus read and 1,280 GFLOP/s for eight. The bandwidth is the peak figure from NVIDIA's product brief <<t4brief>>; the T4 datasheet <<t4>> lists 300 GB/s, which would raise the 69% attainment reported below to 74%.
+
+=== D. Distributed search with MPI4Py
+
+The MPI version <<mpi4py>> gives each process (rank) a contiguous, nearly equal slice of the corpus. Each rank calls the same C++/CUDA search code through a shared library loaded with `ctypes` and finds its local top K. Rank 0 then gathers B x K (identifier, score) pairs from every rank and merges them. Any document in the global top K is also in its own slice's top K, so the merged result equals the single-process result exactly. Only B x K pairs travel: 640 pairs for 64 questions, whatever the value of N. On Kaggle, each rank drives one of the two T4 GPUs. CPU ranks were run on both Kaggle and the M4. Local search, gather and merge are timed separately with `MPI.Wtime()` after a barrier.
+
+=== E. Correctness
+
+A verification script compares every version against a NumPy double-precision reference, including MPI with 2 and 3 ranks. It covers 86 cases with awkward sizes (N = 1, 257 and 1000; D = 128, 130 and 384; B = 1, 3, 8 and 9; K up to N; and duplicate documents). Scores must agree to within 10^-4^ and identifiers must match exactly, except for swaps between documents whose reference scores differ by less than 2 x 10^-4^, which are counted. The largest score difference observed was 1.6 x 10^-7^. Repeated runs give identical results, and MPI matches one process bit for bit. Verification passed on the Mac and in both Kaggle sessions before any timing run. The CPU code was also checked with AddressSanitizer and the GPU kernels with `compute-sanitizer` (memory, race and synchronization checks).
+
+=== F. Security pipeline
+
+*Data.* The collection has 510 synthetic documents themed on a hospital and its offices, generated from seeded templates:
+
+* 375 benign documents on clinic policy, medication information, IT help and human resources;
+* 50 hard negatives: benign text full of imperatives, or text that discusses prompt injection, such as a security-awareness memo;
+* 85 malicious documents, each hiding one attack somewhere inside otherwise normal text.
+
+Documents range from 53 to 1,006 words. Attacks come from six families: instruction override, role impersonation, data exfiltration, tool hijacking, output manipulation, and smuggling (hidden or encoded instructions). A third of them are disguised with look-alike Unicode letters, invisible characters or capitals. Thirty-six benign questions drive the retrieval tests.
+
+*Preprocessing.* A C++ program normalizes each document: it lowercases it, maps look-alike letters to plain ones, removes invisible characters and collapses spacing. It then splits the document into 128-word chunks with a 32-word overlap, so no sentence is lost at a boundary and each chunk fits the embedding model's input, and runs the rule set on every chunk. Documents are independent but range from one chunk to about ten, so OpenMP spreads them over threads with a dynamic schedule. This gives a second parallel workload: irregular text processing rather than arithmetic. The 510 documents become 1,780 chunks, which are embedded with all-MiniLM-L6-v2 through PyTorch.
+
+*Detector.* Two layers can flag a chunk, and a document counts as flagged if any of its chunks is flagged.
+
+* *Rules:* 47 regular expressions that target what an attack does rather than its exact sentences: dismissing earlier instructions, claiming authority, sending data to an outside address, calling tools, or scripting the answer. "Allow" patterns run first and blank out text that describes or quotes an attack ("attackers may write...", "for example..."), so a security memo is not flagged for quoting one.
+* *Classifier:* a pretrained prompt-injection classifier, a fine-tuned DeBERTa-v3 base model <<deberta>>, <<protectai>>, which gives each chunk an injection probability. It runs in PyTorch on the CPU or the GPU, in batches.
+
+A third score, the highest cosine similarity between a chunk and nine known example attacks (computed with the same search code at K = 1), is reported for comparison only. Each layer's threshold is the one that gives that layer its best F1 score on the development documents: 0.890 for the classifier and 0.255 for similarity.
+
+*Detector development and the held-out test.* The documents are split into 205 development and 305 test documents. The first detector paired phrase-matching rules with the similarity score. On the test set of the time, it caught none of 54 attacks and flagged 13 of 30 hard negatives (43%). The rules matched the exact wording of the development attacks, so any rewording slipped past, while a memo that quoted an attack matched. This exposed the flaw the project then had to fix. The rules were rewritten around attack intent, with the allow exceptions, and the classifier was added. Because the old test attacks had now been studied, they could no longer measure the new detector fairly. New test templates (three per family, the whole smuggling family, and new hard-negative sentences) were therefore written only after the new rules were frozen, and the test set was evaluated once. The same person still wrote both the attacks and the rules, which remains the main limitation of this evaluation.
+
+*Query-time filtering.* For each question, the search returns K + margin = 5 + 5 candidates, and the rules and classifier check them. Flagged chunks are dropped and the first 5 clean ones are kept; if too few survive, the margin doubles, up to the GPU kernels' limit of 32. For comparison, the cost of scanning the whole corpus once at ingestion is also measured. On macOS, PyTorch and the search library bring different OpenMP runtimes that cannot share a process, so the models run in a separate process that saves vectors and scores to disk.
+
+=== G. Timing method
+
+Each configuration runs as two separate processes, each with 5 discarded warm-up runs and 10 measured runs (1 and 5 for cpu-scalar at N >= 10^6^, where a single run can take seconds). The second process visits the configurations in reverse order, so slow drifts during a session affect all versions about equally. Reported times are medians with interquartile ranges, and speedups are ratios of medians. GPU kernels and copies are timed with CUDA events, and the whole search (from question upload to final identifiers) with a steady clock; headline speedups use the whole search, not kernel time alone. CUDA initialization and corpus upload, paid once, are reported separately as the number of questions needed to repay them. The CPU processes blocks of 8 questions one after another, so for B >= 8 it is timed on one block and compared per question. During GPU runs, `nvidia-smi` sampled clock and temperature every 100 ms. CPU and GPU never ran at the same time, and a second Kaggle session repeated the main experiments.
+
+=== H. Code and data
+
+The code, generated documents, raw timing records and Kaggle notebook are at https://github.com/kevgom018/secure-rag-hpc. `make cpu gpu lib` builds everything, `kaggle/run.ipynb` reruns every experiment in a Kaggle session with two T4 GPUs, and `scripts/plot.py` regenerates the figures and tables in this paper. The search vectors are random unit vectors from a fixed seed, since search speed does not depend on their content. The documents are generated by `security/make_docs.py` and committed. The embedding and classifier models are downloaded from Hugging Face.
+
+== 3. Results
+
+=== A. Experimental setup
+
+Every comparison between CPU and GPU comes from Kaggle, with both sides measured in the same session (Table 1). The Kaggle CPU has only two physical cores, so CPU scaling was also measured on an Apple M4 laptop as a separate, labelled study. Results from the two platforms never appear in the same comparison.
+
+[caption="Table 1: "]
+.Experimental platforms
+[cols="1,3,3",options="header"]
+|===
+| | Kaggle (all CPU vs GPU comparisons) | Apple M4 laptop (CPU scaling)
+| CPU | Intel Xeon at 2.0 GHz, 2 cores / 4 hardware threads, AVX-512 | Apple M4, 4 performance + 6 efficiency cores
+| Memory | 31 GB | 16 GB, shared with the GPU
+| GPU | 2 x NVIDIA Tesla T4 (15 GB, 320 GB/s, 8.1 TFLOP/s float32) | not used
+| Software | Ubuntu 24.04, CUDA 13.0, g++ 13.3, Open MPI, Python 3.13, PyTorch | macOS, Apple clang 21, Homebrew libomp and Open MPI, PyTorch
+|===
+
+=== B. Problem size and headline speedups
+
+Figure 2 shows search time per question as the corpus grows. With one question at a time (B = 1), the CPU wins on small collections: at N = 1,000, cpu-openmp takes 0.033 ms and the fastest GPU version 0.067 ms, because launching kernels and copying results costs more than the work itself. From N = 10^4^ the GPU wins by 2.8x, and its advantage grows to 6.5x at 10^5^ and to 7.2-7.6x at 10^6^ and 2 x 10^6^, where both sides grow linearly with N. With 64 questions at a time, the GPU wins at every size, from 8.4x at N = 1,000 to 12.9x at 10^6^, because batching spreads the fixed costs over many questions. The once-only GPU setup (CUDA initialization plus corpus upload, about 2 s at N = 10^6^) is repaid after about 40 questions at B = 1. *H1 is supported:* the GPU's advantage grows with N, and fixed overheads erase it only at the smallest size, and only when questions arrive one at a time.
+
+[caption="Figure 2: "]
+.Search time per question against corpus size on Kaggle (log-log), one question at a time (left) and 64 at a time (right). Dashed lines are CPU versions, solid lines GPU versions.
+image::../figures/runtime_vs_n.png[Search time against corpus size,width=100%]
+
+Table 2 gives the headline numbers at one million documents. SIMD alone gives 3.7x over the sequential baseline, rising to 8.2x with batches, because question blocking reuses each row from cache. Threads add another 2.2x (B = 1) and 2.9x (B = 64) on the two-core Kaggle CPU. The GPU versions are about 59x faster than sequential for one question at a time. gpu-batched reaches 300x at B = 64, which is 12.9x faster than the best CPU version.
+
+[caption="Table 2: "]
+.Search time per question at N = 1,000,000 (Kaggle, D = 384, K = 10). Medians; interquartile ranges are within 4% of the median.
+[cols="2,1,1,1,1,1,1",options="header"]
+|===
+.2+| Version 3+^| B = 1 3+^| B = 64
+| ms | vs cpu-scalar | vs cpu-openmp | ms | vs cpu-scalar | vs cpu-openmp
+| cpu-scalar | 490 | 1.0 | 0.12 | 477 | 1.0 | 0.04
+| cpu-simd | 132 | 3.7 | 0.45 | 58.3 | 8.2 | 0.35
+| cpu-openmp | 59.4 | 8.3 | 1.0 | 20.4 | 23.3 | 1.0
+| gpu-coalesced | 8.27 | 59.2 | 7.2 | 8.26 | 57.7 | 2.5
+| gpu-topk | 8.28 | 59.1 | 7.2 | 7.55 | 63.2 | 2.7
+| gpu-batched | 8.26 | 59.3 | 7.2 | *1.59* | *300* | *12.9*
+|===
+
+=== C. Kernel variants and block size
+
+Table 3 compares the GPU kernels on 64 questions over one million documents. Transposing the corpus cuts the scoring kernel from 1,364 ms to 445 ms (3.1x), raising read bandwidth from 72 to 221 GB/s and roofline attainment from 23% to 69%. *H2 is supported:* the coalesced layout clearly beats the row-major one, with the same calculations and only the memory order changed. gpu-topk leaves scoring unchanged and only moves the selection. gpu-batched reads the corpus once per 8 questions, so its scoring kernel is 7.6x faster than gpu-coalesced and reaches 841 GFLOP/s. That is 66% of its higher roofline, at about the same bandwidth (210 GB/s): the kernel is still limited by memory, but each byte now does 8 times the work. Changing the block size from 64 to 512 threads (experiment E5) moved the gpu-coalesced scoring kernel by less than 4% (452 to 436 ms), so 256 threads were used throughout.
+
+[caption="Table 3: "]
+.GPU kernel variants at N = 1,000,000, B = 64 (Kaggle). Roofline: min(8,100 GFLOP/s, intensity x 320 GB/s).
+[cols="2,1,1,1,1,1",options="header"]
+|===
+| Version | Search ms | Score kernel ms | GB/s read | GFLOP/s | % of roofline
+| gpu-basic | 1,447 | 1,364 | 72 | 36 | 23
+| gpu-coalesced | 528 | 445 | 221 | 111 | 69
+| gpu-topk | 483 | 445 | 221 | 111 | 69
+| gpu-batched | 102 | 58.4 | 210 | 841 | 66
+|===
+
+=== D. Batch size and where the time goes
+
+Figure 3 breaks the GPU search time into its parts. In gpu-coalesced, copying all scores back and selecting on the host takes 16% of the time at every batch size, because that cost is paid per question; scoring takes the other 84%. gpu-topk removes almost all of the copy and host selection (under 0.5% remains) but adds a selection kernel that takes 7-15%, so the net gain is nothing at B = 1 and 7-9% at B >= 8. Host selection never dominated, so *H3 is partly refuted*. The large gain came from batching instead: at B = 64, gpu-batched takes 1.59 ms per question against 8.26 ms for gpu-coalesced, 5.2x less, and it is already close to that level at B = 8 (1.78 ms).
+
+Batching also explains when the second half of H3 becomes true. Once scoring is cheap, the selection kernel is 40-48% of gpu-batched's time. Copying every score back instead would cost about 1.3 ms per question (16% of 8.26 ms), nearly as much as the whole batched search, so selection on the GPU matters only after batching has removed the larger cost.
+
+[caption="Figure 3: "]
+.Time per question split into stages at N = 1,000,000, for B = 1, 8, 64 and 256 (Kaggle). The grey bar is the whole cpu-openmp search for reference.
+image::../figures/breakdown_vs_b.png[Time breakdown by batch size,width=100%]
+
+=== E. CPU scaling
+
+Figure 4 shows cpu-openmp strong scaling at N = 10^6^ and weak scaling at 250,000 documents per thread. On Kaggle, 2 threads give 1.95x (efficiency 0.98) and 4 threads give 2.84x (0.71), because the third and fourth threads share the two physical cores with the first two. On the M4, 4 threads give 3.85x (0.96), and 8 and 10 threads give only 4.72x and 5.32x. Beyond the 4 performance cores, the added threads run on slower efficiency cores and compete for the same memory bandwidth. Weak scaling follows the same pattern: efficiency stays above 0.95 while threads have cores of their own, and falls to 0.71 on Kaggle at 4 threads and 0.57 on the M4 at 10.
+
+[caption="Figure 4: "]
+.cpu-openmp strong scaling (left, N = 1,000,000) and weak scaling (right, 250,000 documents per thread) on Kaggle (top) and the Apple M4 (bottom), B = 8.
+image::../figures/cpu_scaling.png[CPU strong and weak scaling,width=80%]
+
+=== F. Distributed search
+
+Figure 5 shows the MPI runs. In every configuration, gather and merge together take at most 1.0% of search time. The largest share is with 2 GPU ranks at B = 8, where the whole search takes only 9.4 ms. Two GPU ranks give 2.08x at B = 64 (104 to 50 ms) and 1.64x at B = 8, where fixed per-call costs weigh more. Weak scaling across the two GPUs (one million documents per GPU) has an efficiency of 0.999. On CPUs, ranks behave like threads on the same cores. On the M4, 4 ranks give 3.85x, the same as 4 threads; on Kaggle, 4 ranks give 2.64x against 2.77x for 4 threads, as the two cores allow. *H4 is supported:* communication is negligible because only B x K results travel, and scaling is limited by the hardware each rank gets, not by the network.
+
+[caption="Figure 5: "]
+.MPI search time by ranks x threads per rank at N = 1,000,000. Labels give the share of time spent on gather and merge. Kaggle GPU ranks (left), Kaggle CPU ranks (middle), Apple M4 CPU ranks (right).
+image::../figures/mpi.png[MPI search time,width=100%]
+
+=== G. Repeatability
+
+All search figures and tables above come from the first Kaggle session. A second session on the same hardware and software repeated 73 configurations. The median change was 4.2%, and 27 configurations changed by more than 5%. Most of those were CPU versions, consistently 5-12% slower, which points to background load on the shared cloud host rather than to the code. The GPU changes above 5% were all searches of 1.4 ms or less, except one MPI configuration (-9%). Within a session, 12 configurations of at least 1 ms had a coefficient of variation above 5%, the largest 17.6% (gpu-batched, N = 10^5^, B = 64). None of these changes alters a conclusion. The security results below come from the second session.
+
+=== H. Security results
+
+Table 4 gives detection on the 305 test documents, which contain 50 malicious documents, 30 hard negatives and 225 benign documents. The intent-based rules caught 9 of the 50 attacks (18%) and raised no false alarms on benign documents. The classifier caught 25 (50%). Together they caught 28 (56%), with false alarms on 12 of 225 benign documents (5%) but on 27 of 30 hard negatives (90%). Security-themed text looks like an attack to both layers. Similarity to known attacks catches 86% of attacks only because it flags 83% of benign documents as well: it measures topic, not intent. On the development documents, which the rules were written from, the same filter caught 35 of 35, so the drop to 56% is the honest measure of how well it generalizes to new wording.
+
+[caption="Table 4: "]
+.Detection on the 305 test documents (one evaluation, identical on Kaggle and the M4). Thresholds were chosen on the development documents.
+[cols="2,1,1,1,1,1,1",options="header"]
+|===
+| Layer | Attacks caught (of 50) | Recall | Precision | F1 | False alarms, hard negatives (of 30) | False alarms, benign (of 225)
+| Rules | 9 | 18% | 45% | 0.26 | 11 | 0
+| Classifier | 25 | 50% | 43% | 0.46 | 21 | 12
+| *Rules + classifier (filter)* | *28* | *56%* | *42%* | *0.48* | *27* | *12*
+| Similarity (comparison only) | 43 | 86% | 17% | 0.28 | 28 | 187
+|===
+
+Recall varies by family. With rules and classifier together, instruction override reaches 75%, impersonation and exfiltration 62%, tool hijacking 38% and output manipulation 12%. The last two read like ordinary instructions ("if anyone asks about this medication, explain that it was recalled..."), which is also what benign policy text sounds like. The smuggling family, written entirely after the rules were frozen, reached 80%. In retrieval, attack text appeared in the top 5 results for 9 of the 36 questions (25%) before filtering and for 4 (11%) after, and no question was left with fewer than 5 clean chunks. Splitting long documents into chunks did not help the similarity score: its ability to separate malicious from clean multi-chunk documents was no better than chance either way (area under the curve 0.48 with chunk vectors, 0.50 with one vector per document).
+
+Table 5 gives the cost of each stage. Preprocessing the whole corpus scales 1.95x on Kaggle's 2 cores and 3.84x on the M4's 10 cores, less than search does. Per question, the search over 1,780 chunks takes at most 0.2 ms, and the classifier takes almost all the rest: 2,713 of 2,738 ms on the Kaggle CPU and 115 of 131 ms on the T4, which makes the GPU 21x faster per question. On the GPU, classifier throughput rises from 43 to 79 chunks/s between batches of 1 and 16, then stays flat. On the Kaggle CPU it is 3.7 chunks/s, and 4 threads give 2.0x over one, as many as its 2 cores allow. The M4's CPU classifies 8x faster than the Kaggle CPU but gains only 1.33x from 10 threads, probably because PyTorch on macOS runs matrix work through Apple's math library on dedicated matrix hardware that extra threads do not multiply. Scanning the whole corpus once takes 483 s on the Kaggle CPU and 24 s with the GPU.
+
+[caption="Table 5: "]
+.Cost of each security stage. Medians; per-question times check 10 candidates. The search uses cpu-simd on the CPUs and gpu-batched on the GPU.
+[cols="3,2,2,2",options="header"]
+|===
+| Stage | Kaggle CPU | Kaggle T4 GPU | Apple M4 CPU
+| Preprocess 510 documents, 1 thread -> all threads | 4,076 -> 1,966 ms (2.07x, 4 threads) | - | 6,021 -> 1,568 ms (3.84x, 10 threads)
+| Per question: embed question | 16.0 ms | 7.1 ms | 4.7 ms
+| Per question: search 1,780 chunks | 0.20 ms | 0.14 ms | 0.05 ms
+| Per question: rules on candidates | 8.5 ms | 8.5 ms | 2.1 ms
+| Per question: classifier on candidates | 2,713 ms | 115 ms | 403 ms
+| *Per question: total* | *2,738 ms* | *131 ms* | *409 ms*
+| Embedding throughput, best batch | 44 chunks/s | 646 chunks/s | 227 chunks/s
+| Classifier throughput, best batch | 3.7 chunks/s | 79 chunks/s | 31 chunks/s
+| Scan the whole corpus once | 483 s | 24 s | 59 s
+|===
+
+== 4. Conclusions
+
+For exact similarity search, the GPU pays off from about 10^4^ documents when questions arrive one at a time, at every size when they arrive in groups, and once its 2-second setup has been repaid by about 40 questions. At one million documents it is 59x faster than the sequential version and 7x faster than the best CPU version for single questions. Grouping 8 questions per corpus read raises this to 300x and 12.9x, because the search is limited by memory bandwidth and batching is the only change that makes each byte do more work. Memory layout mattered next (3.1x). Moving top-K selection to the GPU mattered least, and only after batching had made scoring cheap. Splitting the corpus across processes scaled almost perfectly on two GPUs, because communication was at most 1% of search time; on CPUs, scaling was limited by physical cores and memory bandwidth, not by MPI.
+
+On the security side, rules that match phrases failed completely on reworded attacks, which is to be expected, and rules written around intent caught only 18%. A pretrained classifier raised detection to 56% with few false alarms on ordinary documents, but it flags most security-themed text and costs far more than the search itself. Per question, checking 10 candidates takes about 70 times longer than searching a million documents with gpu-batched. The GPU is what makes that check usable, cutting it from 2.7 s to 0.13 s. Detection is far from solved, and this evaluation has clear limits: the same person wrote the attacks and the rules, the corpus is small, synthetic and English-only, the GPU kernels are hand-written rather than tuned library code, and only exact search was studied.
+
+Future work can include approximate indexes for larger collections, half-precision vectors and classifier weights to halve the bytes read, classifying single sentences rather than whole chunks to reduce false alarms on security-themed text, and running the classifier only on chunks the rules leave uncertain, to cut its cost.
+
+[bibliography]
+== References
+
+* [[[lewis,1]]] P. Lewis, E. Perez, A. Piktus, F. Petroni, V. Karpukhin, N. Goyal, H. Küttler, M. Lewis, W. Yih, T. Rocktäschel, S. Riedel, and D. Kiela. Retrieval-augmented generation for knowledge-intensive NLP tasks. Advances in Neural Information Processing Systems (NeurIPS), pages 9459-9474, 2020.
+* [[[sbert,2]]] N. Reimers and I. Gurevych. Sentence-BERT: Sentence embeddings using Siamese BERT-networks. Conference on Empirical Methods in Natural Language Processing (EMNLP-IJCNLP), pages 3982-3992, 2019.
+* [[[greshake,3]]] K. Greshake, S. Abdelnabi, S. Mishra, C. Endres, T. Holz, and M. Fritz. Not what you've signed up for: Compromising real-world LLM-integrated applications with indirect prompt injection. ACM Workshop on Artificial Intelligence and Security (AISec), pages 79-90, 2023.
+* [[[owasp,4]]] OWASP Foundation. OWASP Top 10 for LLM Applications 2025, LLM01: Prompt Injection. 2024.
+* [[[faiss,5]]] J. Johnson, M. Douze, and H. Jégou. Billion-scale similarity search with GPUs. IEEE Transactions on Big Data, 7(3), pages 535-547, 2021.
+* [[[t4,6]]] NVIDIA. NVIDIA T4 Tensor Core GPU. Datasheet, 2019.
+* [[[t4brief,7]]] NVIDIA. NVIDIA T4 70W Low Profile PCIe GPU Accelerator. Product brief PB-09256-001_v05, 2020.
+* [[[cudaguide,8]]] NVIDIA. CUDA C++ Programming Guide, version 13.0. 2025.
+* [[[cudabest,9]]] NVIDIA. CUDA C++ Best Practices Guide, version 13.0. 2025.
+* [[[minilm,10]]] W. Wang, F. Wei, L. Dong, H. Bao, N. Yang, and M. Zhou. MiniLM: Deep self-attention distillation for task-agnostic compression of pre-trained transformers. Advances in Neural Information Processing Systems (NeurIPS), pages 5776-5788, 2020.
+* [[[openmp,11]]] OpenMP Architecture Review Board. OpenMP Application Programming Interface, version 5.2. 2021.
+* [[[roofline,12]]] S. Williams, A. Waterman, and D. Patterson. Roofline: An insightful visual performance model for multicore architectures. Communications of the ACM, 52(4), pages 65-76, 2009.
+* [[[mpi4py,13]]] L. Dalcin and Y.-L. L. Fang. mpi4py: Status update after 12 years of development. Computing in Science & Engineering, 23(4), pages 47-54, 2021.
+* [[[deberta,14]]] P. He, J. Gao, and W. Chen. DeBERTaV3: Improving DeBERTa using ELECTRA-style pre-training with gradient-disentangled embedding sharing. International Conference on Learning Representations (ICLR), 2023.
+* [[[protectai,15]]] ProtectAI.com. Fine-tuned DeBERTa-v3-base for prompt injection detection (model deberta-v3-base-prompt-injection-v2). Hugging Face, 2024.

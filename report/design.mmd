@@ -1,0 +1,31 @@
+%% Figure 1: system design. Render: npx -p @mermaid-js/mermaid-cli mmdc -i design.mmd -o design.png -s 3 -b white
+%%{init: {"flowchart": {"wrappingWidth": 280}}}%%
+flowchart TB
+  subgraph ING["Ingestion: once per document"]
+    direction LR
+    A1["Hospital staff assistant:<br/>policy manuals and records"] -.- D
+    A2["Support bot: outsiders write<br/>the tickets and emails, so<br/>attacker text enters here"] -.- D
+    D["Documents"] --> P["Preprocess<br/>C++ / OpenMP<br/>normalize, chunk,<br/>match rules"]
+    P --> E["Embed chunks<br/>MiniLM on<br/>CPU or GPU"]
+    E --> V[("Vector corpus<br/>N x 384 floats")]
+  end
+
+  subgraph QRY["Query path: every question"]
+    direction LR
+    Q["Question"] --> QE["Embed question<br/>MiniLM"]
+    QE --> S["Exact top-K search<br/>CPU: scalar, SIMD, OpenMP<br/>GPU: CUDA kernels<br/>MPI: one shard per rank"]
+    S -->|"K + margin"| F["Detector<br/>rules + classifier"]
+    F -->|"clean top K"| L["Language model<br/>(outside this project)"]
+    F -->|"flagged"| X["Dropped"]
+    S -.- A4["Hot path: every question<br/>reads the whole corpus"]
+    F -.- A3["Enterprise search: a planted<br/>page can reach any employee,<br/>so results are checked here"]
+  end
+
+  ING -->|"corpus vectors"| QRY
+
+  classDef app fill:#fff7d6,stroke:#b8962e,color:#333
+  classDef ext fill:#f4f4f4,stroke:#999,stroke-dasharray:5 5,color:#555
+  classDef drop fill:#fde2e2,stroke:#c44,color:#333
+  class A1,A2,A3,A4 app
+  class L ext
+  class X drop
