@@ -65,3 +65,5 @@ figures/    generated plots
 docs/       project plan and course material
 report/     final paper
 ```
+
+Note: Various parts of this project were facilitated/enhanced by AI, specifically Anthropic's Claude Opus model. This was mainly used to write, optimize, and debug code, as well as improve documentation and the report, and at times to interpret data and results.
